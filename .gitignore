@@ -20,6 +20,11 @@
 # Eclipse Phase is CC BY-NC-SA 4.0: NonCommercial and ShareAlike both conflict
 # with this repository's licence, so its text, data and module must never ship.
 /Game_Systems/EclipsePhase/
+# Player-side notes for an RP someone else runs. Not this engine's content, and it
+# quotes other players. It is also a local-only nested repository, so traversal stops
+# there anyway; this line keeps it out of `git status` and states the intent. Neither
+# barrier stops an explicit `git add -f` on a single file inside it.
+/Terra_Invicta_RP/
 /Writing_Projects/
 /Stories/
 /Perchance_prompts/

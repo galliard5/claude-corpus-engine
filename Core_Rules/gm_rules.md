@@ -399,6 +399,34 @@ writing any NPC dialogue:
 **Relationships change through demonstrated player action only** — never through narrative
 convenience or the passage of time alone.
 
+### Names
+
+**Check every invented name before it is used.** Names made up on the fly drift back to the same
+few favourites, and two unrelated people sharing a name reads as a continuity error. Before a new
+NPC, house or place is named in play:
+
+1. **Draw from the setting's name pool first**, if its setting profile names one. Skip anything on
+   the pool's overused list.
+2. **Search the corpus for the given name and the surname separately** (`search_corpus`). Check
+   near-matches too: names sharing their first four letters, or that sound alike read aloud.
+3. **Given names repeat; surnames make families.** A shared given name implies nothing, and among
+   nobility it is often deliberate — a child named for a grandparent, a liege or the Emperor, and a
+   ruler's name spreading through the commons in their reign. A given-name match matters only when
+   both people are active in the same campaign and could be confused at the table.
+4. **If a surname matches, settle it before the name is spoken:**
+   - **Family.** The two are kin. Decide the link — it may stay vague, "a cousin's line" — and
+     note it in both character files at checkpoint.
+   - **Common name.** Allowed for the setting's equivalents of Smith or John: occupational
+     surnames and the commonest given names, as the pool marks them. No connection is implied and
+     none is mentioned in play, provided the two never share a campaign.
+   - **Neither.** Choose another name.
+5. **Near-matches collide within one campaign** even when spelled differently. Players hear names;
+   they do not read them.
+6. **At checkpoint, record each new name** in the pool's in-use list with who carries it.
+
+**A name the player chooses is theirs.** If it collides, say so once, plainly, and accept their
+call — family, coincidence, or a different name.
+
 ---
 
 ## The world in motion

@@ -35,6 +35,18 @@ while it stays rare.
 
 ---
 
+## 2026-12-12
+
+### Added
+
+- **`gm_rules.md` checks invented names for collisions before they are used.** A new *Names* section
+  under *The NPC engine*: draw from the setting's name pool if its setting profile names one, search
+  the corpus for the given name and surname separately, and treat sound-alikes as collisions within
+  a campaign. Given names may repeat freely, since namesakes are common among nobility. A surname
+  match is settled before the name is spoken: a family link recorded in both files, a common name
+  the pool marks as such, or a different name. A setting with no name pool still gets the corpus
+  check; to add one, name it in the setting profile.
+
 ## 2026-11-19
 
 ### Changed

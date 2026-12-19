@@ -41,7 +41,7 @@ corpus output byte-identical to schema 1 on the same inputs.
 |-------------------------|-----------|-----------------------------------------------------|
 | entry_key               | TEXT PK   | Joins to `corpus_fts.entry_key`: `doc:<path>` or `rec:<dataset>/<id>` |
 | path                    | TEXT      | The container file (a dataset file is shared by all its records) |
-| doc_type                | TEXT      | YAML frontmatter `type:` field (exact string)       |
+| doc_type                | TEXT      | YAML frontmatter `type:` field (exact string); `image` for images indexed by prompt |
 | missing_name            | INTEGER   | 1 if `name:` absent or empty                        |
 | missing_keywords        | INTEGER   | 1 if `keywords:` absent or empty                    |
 | missing_description     | INTEGER   | 1 if `description:` absent or empty                 |
@@ -151,6 +151,7 @@ Implemented as an FTS5 column filter (`category:"[Faction]"`) added to the MATCH
 type_filter="setting-document"  # exact match
 type_filter="character"
 type_filter="session"
+type_filter="image"             # images, searched by the prompt stored in them (Indexer.md, Image prompts)
 ```
 
 Case-sensitive, exact-match. Hyphens are fine (this is the whole reason `corpus_meta` exists).

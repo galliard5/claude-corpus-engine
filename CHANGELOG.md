@@ -35,6 +35,19 @@ while it stays rare.
 
 ---
 
+## 2026-12-18
+
+### Added
+
+- **Images can be searched by the prompt that made them.** The indexer reads the generation prompt stored inside an
+  image, either ComfyUI's own metadata in a PNG or an image card in a PNG or JPEG, and indexes it with the model name.
+  `search_corpus("lighthouse fog", type_filter="image")` finds the picture, and `get_section` returns its prompt
+  without loading the image. Two new `[context_limits]` values control it: `image_prompt` still lists an image that
+  has no prompt by filename, and `image_prompt_only` leaves it out. The shipped config uses the first for `*.jpg` and
+  the second for `*.png`, which is now an indexed type. The next index rebuild applies it. Rebuilding the
+  `corpus-search` image is optional and only updates the tool's own description and its message for an image with no
+  prompt. Details in `Indexer.md`, *Image prompts*.
+
 ## 2026-12-12
 
 ### Added

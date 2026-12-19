@@ -105,6 +105,9 @@ changed 2026-11-15: audit batch 3 — the two chain-search refusals that can onl
   resolution (a snapshot database changed; layer tables broke) carry the full resolution header.
   Resolution itself now refuses unreadable layer tables, so status reports them too.
 
+changed 2026-12-18: type_filter documents "image" (images indexed by their stored prompt), and
+  get_section says so when an image has no prompt instead of blaming the line limit.
+
 changed 2026-11-15: audit batch 4 — a vector chain search gives a layer with no vector table
   any of the query's words (_query_words), quoted, instead of the query as FTS syntax, which
   aborted the whole search on an apostrophe (C2); the module registry is read with the corpus
@@ -898,7 +901,8 @@ def search_corpus(
         mode: "fts" | "vector" | "hybrid". Default "fts".
         category_filter: Path-segment filter — matches any single segment of a
             file's corpus-relative path (e.g. "Factions", "Locations").
-        type_filter: Exact match against the type: frontmatter field.
+        type_filter: Exact match against the type: frontmatter field. "image"
+            finds images, searchable by the generation prompt stored in them.
         missing_filter: Find files where a frontmatter field is absent or empty.
             One of: name, keywords, description, type.
         show_sections: Add a `Sections:` line to hits that are large enough to
@@ -1510,6 +1514,8 @@ def get_section(path: str, heading: str | None = None, level: int = 2, system: s
             conn.close()
 
     content = row["content"] or ""
+    if not content.strip() and row["doc_type"] == "image":
+        return f"[!] {wanted} is an image with no generation prompt stored in it, so only its filename is indexed."
     if not content.strip():
         return (
             f"[!] {wanted} is indexed by path only — no content stored. "

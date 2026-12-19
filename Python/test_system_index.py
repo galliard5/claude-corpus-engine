@@ -90,7 +90,7 @@ REPO = HERE.parent
 # The last commit before the per-module search change. The corpus gate runs the builder and server from here.
 BASE_COMMIT = "7bd0891"
 CODE_FILES = ["build_indexes.py", "search_mcp_server.py", "cfg_loader.py", "embedding.py", "indexer.cfg",
-              "system_index.py"]
+              "system_index.py", "image_metadata.py"]
 MODULE, OTHER = "testsys", "othersys"
 GENERATION = re.compile(r"^(?P<module>[a-z0-9_]+)\.(?P<build>[A-Za-z0-9_-]+)\.db$")
 

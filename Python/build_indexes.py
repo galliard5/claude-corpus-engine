@@ -89,6 +89,9 @@ Replaces: build_directory_indexes.py + build_search_index.py
 # changed 2026-11-15: B2's folder variant. prune_registry returns (unregistered, held, refused, unreachable) and keeps
 #   a module whose recorded folder, index.cfg or discovery root now leads out of the corpus (unreachable_folder),
 #   which --all-systems reports as a failure; --system names that cause instead of "no index.cfg".
+# changed 2026-12-18: [context_limits] values image_prompt and image_prompt_only index the generation prompt stored
+#   inside an image (image_metadata.py) as the row's content, with doc_type "image". image_prompt_only leaves an
+#   image with no prompt out of the search index altogether. The summary reports how many prompts were indexed.
 
 Usage:
     python build_indexes.py                   # reads indexer.cfg, writes all outputs
@@ -125,6 +128,7 @@ import system_index
 # sqlite-vec aren't installed (e.g. an older Docker image) — the FTS5 build
 # proceeds unchanged in that case.
 import embedding
+import image_metadata
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +288,7 @@ def parse_context_limits(cfg: dict) -> tuple[int, list[tuple[str, object]]]:
 
     When matching a file, iterate limits in order and keep overwriting —
     last match wins — so general patterns should precede specific ones in the cfg.
-    Values are int or ('line', N) tuple as produced by cfg_loader.
+    Values are int, ('line', N) tuple or an image sentinel string, as produced by cfg_loader.
     """
     settings = cfg.get("context_limits", {}).get("settings", {})
 
@@ -313,6 +317,10 @@ def matches_file_type(filename: str, mode: str, patterns: list[str]) -> bool:
 # ---------------------------------------------------------------------------
 # Context limit resolution and file reading
 # ---------------------------------------------------------------------------
+
+# [context_limits] values that index an image's embedded prompt instead of lines of text.
+IMAGE_PROMPT      = "image_prompt"         # an image without a prompt is still indexed by filename
+IMAGE_PROMPT_ONLY = "image_prompt_only"    # an image without a prompt is left out of the search index
 
 def _read_line_limit(path: Path, line_num: int) -> int:
     """
@@ -352,11 +360,15 @@ def read_file_content(path: Path, limit: object) -> str:
         limit == -1            -> return full file
         limit == ('line', N)   -> read line N of the file to get actual int limit, then apply
         limit == N (int > 0)   -> return first N lines
+        limit == 'image_prompt' or 'image_prompt_only' -> the prompt inside an image, '' if none
 
     Tries UTF-8 then latin-1; returns '' if both fail.
     """
     if limit == 0:
         return ""
+
+    if limit in (IMAGE_PROMPT, IMAGE_PROMPT_ONLY):
+        return image_metadata.read_image_text(path)
 
     if isinstance(limit, tuple) and limit[0] == "line":
         limit = _read_line_limit(path, limit[1])
@@ -708,6 +720,8 @@ class SearchStats:
     # not bytes on disk. A better predictor of embed cost than file count,
     # since a corpus can grow in volume without gaining files.
     content_bytes: int = 0
+    # Images whose embedded generation prompt was indexed as their content.
+    image_prompts: int = 0
     # Phase split. fts_s covers read + parse + insert; embed_s covers the
     # vector lane alone, which is the expensive half and the one that would
     # explain a regression.
@@ -870,6 +884,12 @@ def build_search_db(
             stats.skipped += 1
             continue
 
+        is_image = limit in (IMAGE_PROMPT, IMAGE_PROMPT_ONLY)
+        if is_image and raw:
+            stats.image_prompts += 1
+        elif limit == IMAGE_PROMPT_ONLY:
+            continue
+
         # Frontmatter only meaningful for markdown
         if full_path.suffix.lower() == ".md":
             meta, body = _parse_frontmatter(raw)
@@ -883,7 +903,7 @@ def build_search_db(
         path_str    = str(rel_path).replace("\\", "/")
 
         is_md            = full_path.suffix.lower() == ".md"
-        doc_type         = str(meta.get("type") or "") if is_md else ""
+        doc_type         = str(meta.get("type") or "") if is_md else ("image" if is_image else "")
         missing_name     = int(is_md and not meta.get("name"))
         missing_keywords = int(is_md and not meta.get("keywords"))
         missing_desc     = int(is_md and not meta.get("description"))
@@ -1893,6 +1913,8 @@ def main() -> int:
     print()
     print(f"  Search DB:          {db_path}")
     print(f"  Files indexed:      {stats.indexed}")
+    if stats.image_prompts:
+        print(f"  Image prompts:      {stats.image_prompts}")
     vec_failed = stats.vector_failed
     if args.no_vectors:
         print(f"  Vector index:       skipped (--no-vectors)")

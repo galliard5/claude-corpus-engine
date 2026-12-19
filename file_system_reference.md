@@ -220,7 +220,7 @@ params:
   limit?: integer                  — default 10
   mode?: string                    — "fts" (default) | "vector" | "hybrid"
   category_filter?: string|null    — optional path-segment filter
-  type_filter?: string|null        — exact match on frontmatter type:
+  type_filter?: string|null        — exact match on frontmatter type:; "image" searches images by stored prompt
   missing_filter?: string|null     — name|keywords|description|type (corpus hygiene)
   show_sections?: boolean          — default true; adds the Sections: line (below)
   system?: string|null             — a registered game-system module id; searches its database, not the corpus

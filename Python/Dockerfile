@@ -30,6 +30,7 @@ COPY cfg_loader.py .
 COPY system_index.py .
 COPY rules_chain.py .
 COPY embedding.py .
+COPY image_metadata.py .
 
 # Switch to non-root user for runtime
 USER mcp

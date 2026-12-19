@@ -104,8 +104,9 @@ COPY series_search_mcp_server.py .
 COPY build_indexes.py .
 COPY cfg_loader.py .
 COPY embedding.py .
+COPY image_metadata.py .
 ```
-All server scripts copied (`embedding.py` is the shared vector-search helper). One image serves all three MCP servers — the `command:` in `docker-compose.yml` picks which script each container runs. (Because it's one shared image, `series-search` also carries the embedding deps it never uses — a deliberate tradeoff to avoid maintaining a second image.)
+All server scripts copied (`embedding.py` is the shared vector-search helper; `image_metadata.py` reads prompts stored in images for the index builder). One image serves all three MCP servers — the `command:` in `docker-compose.yml` picks which script each container runs. (Because it's one shared image, `series-search` also carries the embedding deps it never uses — a deliberate tradeoff to avoid maintaining a second image.)
 
 ```dockerfile
 ENV MCP_TRANSPORT=streamable-http

@@ -102,6 +102,7 @@ mode = whitelist
 *.txt
 *.svg
 *.jpg
+*.png
 ```
 
 - `mode` — `whitelist` (only listed are indexed) or `blacklist` (all except listed).
@@ -114,7 +115,8 @@ How many lines of each file get read into the search index `content` column.
 ```cfg
 [context_limits]
 default = -1
-*.jpg = 0
+*.jpg = image_prompt
+*.png = image_prompt_only
 *.svg = 4
 *.aimap.svg = line_8
 ```
@@ -122,11 +124,22 @@ default = -1
 | Value     | Meaning                                                                                                |
 |-----------|--------------------------------------------------------------------------------------------------------|
 | `-1`      | Read the entire file. Default.                                                                         |
-| `0`       | Skip content entirely — path and metadata only. Use for binaries/images.                              |
+| `0`       | Skip content entirely — path and metadata only. Use for binaries.                                     |
 | `N` (int) | Read the first N lines.                                                                                |
 | `line_N`  | Read line N of the file, extract the first integer found there, use that as the line limit.          |
+| `image_prompt` | Images: index the generation prompt stored inside the file. With no prompt, filename only.        |
+| `image_prompt_only` | The same, but an image with no prompt is left out of `search_index.db`.                      |
 
 The `line_N` sentinel is the cleverest part. Worldographer SVG maps declare their own indexable depth on line 8 (the `claude_section_end` of the embedded YAML). So `*.aimap.svg = line_8` means "read line 8, get the number, that's how far down this specific file you should read." Lets the file decide its own indexing depth.
+
+**Image prompts.** Image generators often save the prompt inside the picture, so art can be searched by what it shows. `Python/image_metadata.py` reads it without decoding the picture, in this order:
+
+1. **An image card** — XMP metadata in a PNG or JPEG whose property `{urn:corpus:image-card:1}json` holds a JSON object. Its `prompt` and `generator` strings are used. Any other field in a card is ignored: a card may also carry a copy of, say, a character sheet, which is already indexed as its own document.
+2. **ComfyUI's node graph** — the `prompt` text chunk ComfyUI writes into every PNG it saves. The reader starts at the node that saved the image and follows the links back, so negative prompts, system prompts and switched-off branches stay out. When one run saves several images, the filename decides which node counts; rename the file and all of them do. A prompt that a language model rewrote is indexed as it was before the rewrite, because the graph does not hold the result.
+
+The row's content is a short document, `## Prompt` and `## Generator`, so `get_section(path, heading="Prompt")` returns the whole prompt. Its `doc_type` is `image`, so `type_filter="image"` finds images only and leaves ordinary searches as they were. Metadata that is damaged, or stored after the picture data, counts as no prompt. Sites and editors that strip metadata remove the prompt with it, so not every generated image has one.
+
+The shipped config uses `image_prompt` for JPEG, which keeps portraits findable by filename, and `image_prompt_only` for PNG, which keeps screenshots and page scans out. `Python/test_image_metadata.py` is the self-test.
 
 Matching is fnmatch glob, last-match-wins. So general patterns should appear before specific ones in the cfg.
 

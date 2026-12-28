@@ -61,7 +61,8 @@ and silently leaves Desktop on the old image. Retag, then restart Desktop.
 `filesystem-mcp/check_filesystem_update.py` compares the pinned version against npm and writes
 `UPDATE_STATUS.txt`, with a popup when there is something to look at. Run it by hand, or weekly from
 a Windows scheduled task. `CHECK BY HAND` means the two versions differ but the script can't tell
-that npm's is newer: the pin is a pre-release, `latest` was moved back, or the numbering changed.
+that npm's is newer, most likely because the version format changed. The `Reason` line says why;
+compare the release dates on npm before deciding whether to upgrade.
 
 > **Relocation (2026-06-12):** `docker-compose.yml` and `.env` now live in `Python/` (the corpus-infra repo), not at the corpus root. The build context is `Python/` itself (`context: .`), and the project name is pinned to `corpus-mcp`. **Run all `docker compose` commands from `Python/`.**
 

@@ -58,8 +58,9 @@ while it stays rare.
 ### Fixed
 
 - **`check_filesystem_update.py` reports new releases again.** It compared date versions with semantic versions as
-  plain numbers, so it said "UP TO DATE" for every release from 1.0.0 (2026-10-11) onward. A version it can't rank
-  as newer is now reported as `CHECK BY HAND`. It no longer watches the SDK pull request, which was closed unmerged.
+  plain numbers, so it said "UP TO DATE" for every release from 1.0.0 (2026-10-11) onward. It now checks the version
+  format first. A change of format, or anything else it can't rank as newer, is reported as `CHECK BY HAND` with the
+  reason. It no longer watches the SDK pull request, which was closed unmerged.
 - **Two wrong claims about the filesystem tools in the session docs.** A bare `*.md` in `search_files` matches only
   the top folder, so the examples now use `**/*.md`. A rename that changes only letter case is refused on a Windows
   host, so the docs now give the two-step version.

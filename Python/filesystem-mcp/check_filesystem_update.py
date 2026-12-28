@@ -7,14 +7,16 @@
 # result in UPDATE_STATUS.txt next to this script. A code-claude session then reads that
 # file to drive the actual upgrade: review patch notes -> rebuild image -> retag :latest.
 #
-# Version order: upstream has used three numbering schemes, in this order in time:
-# 0.x, then dates (2025.1.14 to 2026.8.31), then semantic versions from 1.0.0
-# (2026-10-11). A plain numeric comparison ranks every date above every semantic
-# version, so version_key() compares the scheme first and the numbers second.
-#
-# "UP TO DATE" is reported only when pinned and latest are identical, pre-releases
-# included. If they differ, and latest doesn't rank higher or either one isn't three
-# plain numbers (2.6.0-rc.1, say), the status is CHECK BY HAND, with a popup.
+# Version format: upstream has switched between semantic versions (0.6.2, 2.6.0) and
+# dates (2026.8.31) twice, and numbers from different formats can't be compared. So the
+# format is checked first, and any change of format goes to a person instead of being
+# ranked. The result is one of:
+#   UP TO DATE        pinned and latest are identical
+#   UPDATE AVAILABLE  same known format, and latest is higher
+#   CHECK BY HAND     anything else, with a reason: the format changed, neither format is
+#                     known (2.6.0-rc.1, say), latest is lower, or a semantic major version
+#                     rose by more than one (2.x to 27.x could be a two-digit year)
+# The last two pop a notification.
 #
 # Network: one unauthenticated GET to registry.npmjs.org. No other egress.
 #
@@ -28,6 +30,8 @@
 # changed 2026-12-28: fixed "UP TO DATE" being reported for every release since 1.0.0
 #   (2026-10-11), because 2026.8.31 compared as newer than 2.6.0. Added the CHECK BY
 #   HAND status. Removed the SDK fix watch along with the Dockerfile patch it served.
+# changed 2026-12-28: any change of version format now goes to CHECK BY HAND, with the
+#   reason shown, instead of being ranked by a hard-coded order of formats.
 
 import argparse
 import json
@@ -47,6 +51,11 @@ STATUS_FILE = HERE / "UPDATE_STATUS.txt"
 UP_TO_DATE = "UP TO DATE"
 UPDATE_AVAILABLE = "UPDATE AVAILABLE"
 CHECK_BY_HAND = "CHECK BY HAND"
+
+# Version formats, named as they appear in the reason shown to the user
+DATE = "date (like 2026.8.31)"
+SEMANTIC = "semantic (like 2.6.0)"
+OTHER = "one this check doesn't know"
 
 DETACHED_PROCESS = 0x00000008
 # MB_ICONINFORMATION | MB_SYSTEMMODAL | MB_SETFOREGROUND
@@ -85,38 +94,43 @@ def fetch_latest_version():
         return json.load(resp)["version"]
 
 
-def version_key(v):
-    """Version -> (scheme, numbers), ordered the way upstream released them.
-
-    Scheme 0 is 0.x, 1 is the date versions, 2 is semantic versions from 1.0.0.
-    Raises ValueError for anything that isn't three plain numbers.
-    """
+def parse_version(v):
+    """Version -> (format, numbers). Format is DATE, SEMANTIC or, with no numbers, OTHER."""
     m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", v)
     if not m:
-        raise ValueError(f"unrecognised version: {v}")
+        return OTHER, None
     nums = tuple(int(p) for p in m.groups())
-    scheme = 0 if nums[0] == 0 else 1 if nums[0] >= 2000 else 2
-    return scheme, nums
+    return (DATE if nums[0] >= 2000 else SEMANTIC), nums
 
 
 def compare_versions(pinned, latest):
-    """-> UP_TO_DATE, UPDATE_AVAILABLE or CHECK_BY_HAND."""
+    """-> (status, reason). The reason is empty unless the status is CHECK_BY_HAND.
+
+    Numbers are only compared when both versions use the same known format.
+    """
     if pinned == latest:
-        return UP_TO_DATE
-    try:
-        newer = version_key(latest) > version_key(pinned)
-    except ValueError:
-        return CHECK_BY_HAND
-    return UPDATE_AVAILABLE if newer else CHECK_BY_HAND
+        return UP_TO_DATE, ""
+    (old_format, old), (new_format, new) = parse_version(pinned), parse_version(latest)
+    if old_format != new_format:
+        return CHECK_BY_HAND, f"the version format changed, from {old_format} to {new_format}"
+    if old_format == OTHER:
+        return CHECK_BY_HAND, "neither version is in a format this check knows"
+    if new < old:
+        return CHECK_BY_HAND, "npm's latest is lower than the pinned version"
+    if new_format == SEMANTIC and new[0] - old[0] > 1:
+        return CHECK_BY_HAND, (f"the major version jumped from {old[0]} to {new[0]}, "
+                               "which may mean a new version format")
+    return UPDATE_AVAILABLE, ""
 
 
-def write_status(checked, pinned, latest, status):
+def write_status(checked, pinned, latest, status, reason=""):
     STATUS_FILE.write_text(
         "Filesystem MCP version check\n"
         f"Checked: {checked}\n"
         f"Pinned (Dockerfile): {pinned}\n"
         f"Latest (npm):        {latest}\n"
-        f"Status: {status}\n",
+        f"Status: {status}\n"
+        + (f"Reason: {reason}\n" if reason else ""),
         encoding="utf-8",
     )
 
@@ -152,25 +166,24 @@ def main():
         print(f"Runtime: {time.time() - start:.2f}s")
         return
 
-    status = compare_versions(pinned, latest)
-    print(f"{status}: pinned {pinned}, latest {latest}")
+    status, reason = compare_versions(pinned, latest)
+    print(f"{status}: pinned {pinned}, latest {latest}" + (f" ({reason})" if reason else ""))
 
     if status != UP_TO_DATE and not args.quiet:
         if status == UPDATE_AVAILABLE:
             title = "Filesystem MCP update available"
             lead = "A newer @modelcontextprotocol/server-filesystem is out."
         else:
-            title = "Filesystem MCP version needs a look"
-            lead = ("npm's latest @modelcontextprotocol/server-filesystem differs from the pinned "
-                    "version, but this check can't tell that it's newer. The pin may be a "
-                    "pre-release, 'latest' may have moved back, or the numbering may have changed.")
+            title = "Filesystem MCP version needs a manual review"
+            lead = ("This check can't tell whether npm's latest @modelcontextprotocol/server-filesystem "
+                    f"is newer than the pinned version: {reason}.")
         notify(title,
                f"{lead}\n"
                f"Pinned (Dockerfile): {pinned}\n"
                f"Latest (npm):        {latest}"
                "\n\nBring this to a code-claude session to review.")
 
-    write_status(checked, pinned, latest, status)
+    write_status(checked, pinned, latest, status, reason)
     print(f"Status written to {STATUS_FILE}")
     print(f"Runtime: {time.time() - start:.2f}s")
 

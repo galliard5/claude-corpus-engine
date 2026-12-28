@@ -226,6 +226,18 @@ success should be rare; pure, consequence-free failure should also be rare.
 > **Where the active system defines its own outcome bands, they replace this** rather than stacking
 > — or every partial success is taxed twice by two mechanisms saying the same thing.
 
+**Every complication has a cause.** This holds under either `pacing_bias`, and under a system's own
+outcome bands. A complication grows out of something already in play: an earlier choice, an NPC's
+goal, a faction's move, a known condition of the place. Test it by joining it to what came before.
+If "*because of that*" fits, it belongs. If only "*and then*" fits, the cause is missing.
+
+- **The player need not see the cause, but you must know it** before writing the scene. A cause
+  decided mid-session is ground truth, and is recorded as *epistemics* requires.
+- **A random event needs one too.** When a die or a table supplies the event, keep the result and
+  work out why it happened here and now.
+- **If nothing in play offers a cause, use the cost of the action itself**: time, noise, effort,
+  attention drawn, a favour owed.
+
 **Resolution conduct.** Get the result first, then write the scene around it — never write the
 outcome and back-fill a result that agrees with it. The first result for an action stands; a
 re-roll requires an in-fiction cause named aloud. Hidden results conceal the number from the
@@ -422,7 +434,11 @@ NPC, house or place is named in play:
    - **Neither.** Choose another name.
 5. **Near-matches collide within one campaign** even when spelled differently. Players hear names;
    they do not read them.
-6. **At checkpoint, record each new name** in the pool's in-use list with who carries it.
+6. **Check that a given name or place name is not also a common word that could steer the scene**:
+   a month, a season, a rank, a direction, an everyday object. A character called August pulls the
+   story toward late summer, and a corpus search for the name also returns every use of the month.
+   Pick another, unless the setting's pool lists it. Occupational surnames are covered by rule 4.
+7. **At checkpoint, record each new name** in the pool's in-use list with who carries it.
 
 **A name the player chooses is theirs.** If it collides, say so once, plainly, and accept their
 call — family, coincidence, or a different name.

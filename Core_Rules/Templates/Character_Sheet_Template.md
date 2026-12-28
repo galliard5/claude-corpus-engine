@@ -12,6 +12,12 @@ description: One sentence description of the character and their significance
 
 appearance: [Physical description. Include distinctive features, typical clothing, notable items. 1-2 paragraphs.]
 
+**Descriptors (vary these between scenes; do not list them all at once):**
+- Eyes: [3-5 short options covering different qualities, not just synonyms for the colour. E.g. green; narrow; slow to blink; bright in lamplight]
+- [Another feature that will come up often, such as hair, hands, voice or gait]: [3-5 options]
+
+*Optional, for recurring characters. Two or three features is enough. Keep the leading dash on each line, because a line that starts with a bare label is read as a new field.*
+
 personality: **Core Trait:** [One defining characteristic that drives behavior.]
 
 **Flaw:** [One significant weakness or self-sabotaging pattern. Describe how it manifests under stress.]

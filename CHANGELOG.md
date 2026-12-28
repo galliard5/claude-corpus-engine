@@ -54,6 +54,13 @@ while it stays rare.
   - **Safer edits.** `edit_file` keeps a file's CRLF line endings, no longer loses edits when several calls hit one
     file at once, and refuses an empty `oldText`.
   - The September schema patch is gone, because the server now declares JSON Schema 2020-12 itself.
+- **`gm_rules.md` requires a cause for every complication.** The default `pacing_bias: escalation` asked for
+  complications without asking where they came from. Each one must now follow from something already in play, under
+  either pacing setting. The cause can stay hidden from the player, but the GM has to know it and record it.
+- **The name check covers common words.** New given names and place names are also checked against words that could
+  steer a scene, such as months, seasons and ranks. Names listed in a setting's name pool are exempt.
+- **The character sheet template has an optional descriptor list.** It gives a recurring character several ways to
+  describe the same feature, so the prose doesn't repeat one word. Existing sheets don't need changing.
 
 ### Fixed
 

@@ -4,7 +4,7 @@ keywords: [rules, instructions, reference]
 description: Core project rules and procedures for every session
 ---
 
-> **Last edited (UTC):** 2026-09-05T19:51:00Z
+> **Last edited (UTC):** 2026-12-28T17:33:04Z
 > Held in the body rather than the frontmatter so it survives the copy-paste into the
 > claude.ai project-instructions field, where frontmatter is discarded. Bump on every edit.
 
@@ -48,14 +48,15 @@ being broken rather than a server being absent.
 
 The first three run as one Docker Compose stack built from `Python/`. See `System_Documentation/Architecture.md`. The transcript server runs **natively on the host** instead — it drives a real browser, which a container cannot do without being refused by claude.ai's bot check.
 
-**Filesystem Tools (14):**
+**Filesystem Tools (18):**
 - Read: filesystem:read_text_file, filesystem:read_multiple_files, filesystem:read_media_file (filesystem:read_file — DEPRECATED alias for read_text_file, still works)
-- Write: filesystem:write_file, filesystem:edit_file, filesystem:create_directory, filesystem:move_file
+- Write: filesystem:write_file, filesystem:append_file, filesystem:edit_file, filesystem:create_directory, filesystem:copy_file, filesystem:move_file
+- Delete (permanent; see ERROR HANDLING > Deleting files before using): filesystem:delete_file, filesystem:delete_directory
 - Query: filesystem:list_directory, filesystem:list_directory_with_sizes, filesystem:get_file_info, filesystem:directory_tree, filesystem:search_files, filesystem:list_allowed_directories
 
 > The server is the upstream `@modelcontextprotocol/server-filesystem`, pinned and built locally from `Python/filesystem-mcp/Dockerfile` rather than pulled as `mcp/filesystem:latest` (the published image lagged npm by several releases). Build instructions and the version-bump procedure are in that Dockerfile's header comments and in `System_Documentation/Docker_Filesystem.md`.
 >
-> `read_text_file` is the current text-read tool and supports `head`/`tail` line limiting; `read_file` still works but is deprecated. `read_media_file` reads images/audio as base64 (heavy — use sparingly). `list_directory_with_sizes` adds sizes + sorting.
+> `read_text_file` is the current text-read tool and supports `head`/`tail` line limiting; `read_file` still works but is deprecated. A whole-file read is refused over 4 MiB: use `head` or `tail`. `read_media_file` reads images/audio as base64 (heavy — use sparingly). `list_directory_with_sizes` adds sizes + sorting.
 
 ---
 
@@ -134,7 +135,7 @@ STARTUP PROCEDURES — EXECUTE ON EVERY CONVERSATION START
 
 **[FIRST] Preload all MCP tools (prevents deferred-tool load errors on first calls):**
 Call `tool_search("filesystem read write edit corpus index series search record sympy math dice roll")` immediately at session start.
-This loads all 14 filesystem tools, 4 corpus-search tools, 1 index-tools tool, 3 series-search tools, the sympy math tools, and the 2 dice-roller tools into the registry so they're ready for immediate use. Zero cost after first call; eliminates the red parameter-error on initial tool invocations.
+This loads all 18 filesystem tools, 4 corpus-search tools, 1 index-tools tool, 3 series-search tools, the sympy math tools, and the 2 dice-roller tools into the registry so they're ready for immediate use. Zero cost after first call; eliminates the red parameter-error on initial tool invocations.
 
 **Root:** `/corpus` (Docker container path) — ALL MCP file operations confined here. No exceptions.
 **Host path:** `D:\claude\filesystem\` — use this for git, CMD, and native Windows tools.
@@ -168,7 +169,7 @@ This catches the common failure mode where the on-disk file is edited but the pr
 - `Game_Systems/` — the pluggable rules layer: `Baseline/`, any loaded system module, and their adaptation profiles
 - `Python/` — The Docker MCP servers (corpus-search, index-tools, series-search), the index builder, and `docker-compose.yml`. Part of this repository, but dev-side territory: code-claude's domain, not yours to edit or commit. (See CORPUS SEARCH below.)
 - `System_Documentation/` — Reference docs for the indexer, corpus search, Docker, and audit history. Start at `README.md`. Also dev-side.
-- `Trash/` — Soft-delete destination (no permanent deletes)
+- `Trash/` — Soft-delete destination (the default; see ERROR HANDLING > Deleting files)
 - `Working_Documents/` — **Handoffs, proposals, and planning documents go here, not at the corpus root.** Contents are excluded from the public engine repository by a directory rule, so anything written here is unpublished by default. Retire a document to `Trash/` once its work closes, and promote anything durable it produced into `System_Documentation/` first. See its `README.md`.
 - `.github/` — GitHub Codespaces auto-generated; leave alone
 
@@ -542,13 +543,17 @@ Process: Read → identify exact target text → edit with verified string.
 - `filesystem:read_media_file` — `path`  *(image/audio → base64; heavy)*
 - `filesystem:read_multiple_files` — `paths`
 - `filesystem:write_file` — `content`, `path`
+- `filesystem:append_file` — `path`, `content`
 - `filesystem:edit_file` — `path`, `edits`, `dryRun?`
 - `filesystem:create_directory` — `path`
+- `filesystem:copy_file` — `source`, `destination`
 - `filesystem:move_file` — `source`, `destination`
+- `filesystem:delete_file` — `path`  *(permanent; asks the user first)*
+- `filesystem:delete_directory` — `path`  *(permanent; empty folders only; asks the user first)*
 - `filesystem:list_directory` — `path`
 - `filesystem:list_directory_with_sizes` — `path`, `sortBy?`
 - `filesystem:get_file_info` — `path`
-- `filesystem:directory_tree` — `path`, `excludePatterns?`
+- `filesystem:directory_tree` — `path`, `excludePatterns?`, `depth?`
 - `filesystem:search_files` — `path`, `pattern`, `excludePatterns?`
 - `filesystem:list_allowed_directories` — no params
 - `corpus-search:search_corpus` — `query`, `limit?`, `mode?`, `category_filter?`, `type_filter?`, `missing_filter?`, `show_sections?`, `system?`, `representation_filter?`, `campaign?`, `chain?`, `per_layer?`
@@ -574,9 +579,9 @@ Process: Read → identify exact target text → edit with verified string.
   - Host root: `D:\claude\filesystem\`
 
 **Directory verification**: Use `filesystem:list_directory` with `/corpus/...` paths
-**Search when uncertain**: `filesystem:search_files` with patterns like `*.md`
+**Search when uncertain**: `filesystem:search_files` with patterns like `**/*.md` (a bare `*.md` matches only the top folder)
 
-**Case-only renames are supported**: `filesystem:move_file` with source `anna_keller.jpg` → destination `Anna_Keller.jpg` works in a single call. Use this to standardize JPG filenames to match their .md counterparts.
+**Case-only renames take two calls**: `filesystem:move_file` from `anna_keller.jpg` straight to `Anna_Keller.jpg` is refused with "Destination already exists", because Windows treats the two names as one file. Move it to a temporary name first (`anna_keller_tmp.jpg`), then to `Anna_Keller.jpg`. Use this to standardize JPG filenames to match their .md counterparts.
 
 ## FILE CREATION VERIFICATION
 
@@ -727,7 +732,9 @@ ERROR HANDLING
 
 **3-Strike Rule:** If any filesystem command fails 3 times consecutively → HALT, display error details, await user guidance. No automatic retries past 3.
 
-**No Delete Function:** Use `filesystem:move_file` to `Trash/`. If filename exists in Trash/, search for `Filename*` and increment: `Filename_{n+1}.ext`.
+**Deleting files:** Use `filesystem:move_file` to `Trash/`. If filename exists in Trash/, search for `Filename*` and increment: `Filename_{n+1}.ext`. `filesystem:delete_file` and `filesystem:delete_directory` are permanent and can't be undone: use them only when the user asks for a permanent delete in those terms. The server then asks the user to confirm. What to do when nothing was deleted depends on why:
+- **The user declined or cancelled:** stop. Leave the item where it is; don't retry, and don't move it to `Trash/`.
+- **The client can't show the prompt** (Desktop chat couldn't as of 2026-12-28): say so and offer to move it to `Trash/` instead. Move it only if the user agrees.
 
 ## FILESYSTEM ERROR RECOVERY
 

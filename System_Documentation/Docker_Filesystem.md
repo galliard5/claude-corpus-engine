@@ -28,16 +28,23 @@ cd D:\claude\filesystem\Python\filesystem-mcp
 docker build -t mcp/filesystem:<VERSION> .
 ```
 
-The Dockerfile is a `node:22-alpine` base, a global `npm install` of
-`@modelcontextprotocol/server-filesystem` at the pinned version, and an entrypoint. Its header
-comments carry the changelog for each bump.
+The Dockerfile is a `node:24-alpine` base, a global `npm install` of
+`@modelcontextprotocol/server-filesystem` at the pinned version, a build probe, and an entrypoint.
+Its header comments carry the changelog for each bump.
 
-**Temporary patch (since 2026-09-26).** One extra build step edits the bundled MCP SDK so
-`tools/list` declares JSON Schema 2020-12 instead of draft-07. Current Claude clients reject
-draft-07 schemas, which disables every filesystem tool. The same step starts the server and fails
-the build if any tool still declares draft-07. The current build is tagged
-`2026.8.31-schema2020`. The Dockerfile's `PATCH` block explains the upstream cause and when to
-remove it. Until then, `check_filesystem_update.py` watches for the upstream fix.
+**Version numbers.** Upstream went back to semantic versions at 1.0.0 (2026-10-11), after a run of
+date versions ending at 2026.8.31. So 2.6.0 is newer than 2026.8.31, although tools that compare
+the numbers alone rank it lower.
+
+**Build probe.** One build step starts the server and reads `tools/list`. The build fails if there
+is no answer, if any tool declares JSON Schema draft-07, or if none declares 2020-12. Current Claude
+clients reject draft-07 schemas, which disables every filesystem tool. From 2026-09-26 to 2026-12-28
+the image carried a patch for this; the server has declared 2020-12 itself since 1.0.0.
+
+**Deletes.** Since 2.5.0 the server has `delete_file` and `delete_directory`, which ask the user to
+confirm through the client and refuse when the client can't ask. Its `--allow-unconfirmed-delete`
+flag removes that prompt. Don't add the flag: the corpus is mounted read-write, and a delete is
+permanent.
 
 **Bumping the version** has a non-obvious step:
 
@@ -52,7 +59,9 @@ local `:latest` tag is what actually selects the build. A rebuild alone tags onl
 and silently leaves Desktop on the old image. Retag, then restart Desktop.
 
 `filesystem-mcp/check_filesystem_update.py` compares the pinned version against npm and writes
-`UPDATE_STATUS.txt`. Run it occasionally rather than on a schedule.
+`UPDATE_STATUS.txt`, with a popup when there is something to look at. Run it by hand, or weekly from
+a Windows scheduled task. `CHECK BY HAND` means the two versions differ but the script can't tell
+that npm's is newer: the pin is a pre-release, `latest` was moved back, or the numbering changed.
 
 > **Relocation (2026-06-12):** `docker-compose.yml` and `.env` now live in `Python/` (the corpus-infra repo), not at the corpus root. The build context is `Python/` itself (`context: .`), and the project name is pinned to `corpus-mcp`. **Run all `docker compose` commands from `Python/`.**
 

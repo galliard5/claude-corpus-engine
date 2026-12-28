@@ -2,10 +2,10 @@
 name: File System Reference
 keywords: [reference, schemas, templates, procedures, protocols]
 description: Supplementary procedures, tool schemas, and standards — load on demand from file_system_instructions.md
-schemas_verified_utc: 2026-09-05T19:51:00Z
+schemas_verified_utc: 2026-12-28T17:12:00Z
 ---
 
-> **Last edited (UTC):** 2026-09-13T00:05:00Z
+> **Last edited (UTC):** 2026-12-28T17:33:04Z
 > Held in the body rather than the frontmatter so it survives a copy-paste into a
 > project-instructions field, where frontmatter is discarded. Bump on every edit.
 
@@ -39,11 +39,11 @@ This file supplements `file_system_instructions.md`. Load when needed for:
 TOOL SCHEMA REFERENCE
 =====================
 
-> **Dated snapshot, not live truth.** Cached from live introspection, last re-verified 2026-11-14 against all five live servers (`mcp/filesystem:2026.8.31` and the corpus-search and index-tools images rebuilt that day). Live docstrings via `tool_search` are authoritative — on any parameter error or doubt, trust the live schema over this document, then update this section.
+> **Dated snapshot, not live truth.** Cached from live introspection, last re-verified 2026-12-28 against all five live servers (`mcp/filesystem:2.6.0`). Live docstrings via `tool_search` are authoritative — on any parameter error or doubt, trust the live schema over this document, then update this section.
 
 > **Greppable convention — do not break.** Each tool is a `` ### `server:tool_name` `` header followed by a fenced block whose first line is `params:`; each parameter is one line, `name: type (required)` for required or `name?: type` for optional. Prose stays outside the fenced block. The schema-drift linter (`Python/check_schema_drift.py`) parses tool names + params from these blocks and ignores all prose — keep the form exact when adding or editing tools, or the linter silently under-reports. Run it after any tool-surface change; it is what verified the snapshot date above.
 
-Complete schemas for all 14 filesystem + 4 corpus-search + 1 index-tools + 3 series-search + 1 transcript tools = 23 total, captured by direct introspection via `tool_search`.
+Complete schemas for all 18 filesystem + 4 corpus-search + 1 index-tools + 3 series-search + 1 transcript tools = 27 total, captured by direct introspection via `tool_search`.
 
 ## Filesystem Read Tools (4)
 
@@ -56,6 +56,8 @@ params:
   tail?: number
 ```
 **Example:** `path="/corpus/.../character.md"` — reads the entire file. `path=..., tail=20` — last 20 lines only: a cheap peek at a large file without pulling the whole thing into context. `head` and `tail` are mutually exclusive.
+
+**Size limit:** without `head` or `tail`, a file over 4 MiB is refused with an error giving its size. A binary file is refused too; use `read_media_file`.
 
 ### `filesystem:read_file`
 **DEPRECATED — alias for `read_text_file`.** Still served (won't error) and carries the same schema (`head`/`tail` included), but prefer `read_text_file`. The live server labels it deprecated in its own tool description.
@@ -82,9 +84,9 @@ params:
 ```
 **Example:** `paths=["/corpus/.../file1.md", "/corpus/.../file2.md", "/corpus/.../file3.md"]`
 
-**⚠ Caveat:** Many large files in one call can produce oversized payloads. If timing out, fall back to sequential `read_text_file` calls.
+**⚠ Caveat:** Many large files in one call can produce oversized payloads. If timing out, fall back to sequential `read_text_file` calls. One call returns at most 4 MiB of files; each file that doesn't fit is reported as an error in its place.
 
-## Filesystem Write Tools (4)
+## Filesystem Write Tools (6)
 
 ### `filesystem:write_file`
 Create a new file or completely overwrite an existing file. **No warning on overwrite.**
@@ -105,6 +107,15 @@ filesystem:read_text_file(path)   — check frontmatter at top and completion at
 **⚠ Hang caveat:** A `filesystem` call can hang indefinitely, with subsequent calls — even trivial ones — hanging behind it. Investigation (2026-07-03) traced this to Claude Desktop's tool-approval layer, upstream of MCP: the call never reaches the server, so the Docker side is fine and does not need restarting. If a call hangs silently, check for an unanswered approval prompt first; a Desktop restart clears it if none is visible.
 
 Originally attributed to large streamed *inputs* on `write_file` (roughly 10–15 KB+). **That explanation is narrower than the failure:** a 2026-09-04 `read_text_file` with a small input and a large expected *output* hung identically and cleared the same way. Treat large payloads in either direction as a correlation worth avoiding, not a diagnosis — and don't rule the failure out because a call's input is small. Prefer several smaller `edit_file` calls over one large `write_file`, and narrow a large read's range; neither is a guaranteed dodge. Full writeup, including a warning that Desktop's log-based evidence trail is currently unavailable, in `System_Documentation/Docker_Filesystem.md` > Troubleshooting.
+
+### `filesystem:append_file`
+Add text to the end of a file, creating the file if it doesn't exist. Existing content is never changed. The text goes in exactly as given, so end it with a newline if the next append should start on a new line.
+```
+params:
+  path: string (required)
+  content: string (required)
+```
+**Use case:** adding an entry to a running log or notes file, or writing a long document in several smaller calls, without resending what is already there.
 
 ### `filesystem:edit_file`
 Line-based edits via exact string match. Returns git-style diff.
@@ -140,6 +151,15 @@ params:
 ```
 **Example:** `path="/corpus/World_Building/New_Setting/Characters"`
 
+### `filesystem:copy_file`
+Copy one file without reading its content into the conversation. Keeps permissions and modification time. Folders are not copied. **Fails if destination already exists.**
+```
+params:
+  source: string (required)
+  destination: string (required)
+```
+**Use case:** starting a new document from a template, or keeping a copy before a large edit.
+
 ### `filesystem:move_file`
 Move or rename files and directories. Single operation handles both. **Fails if destination already exists.**
 ```
@@ -151,7 +171,27 @@ params:
 - Rename in place: `source="/corpus/.../Old_Name.md", destination="/corpus/.../New_Name.md"`
 - Move to subfolder: `source="/corpus/.../Characters/X.md", destination="/corpus/.../Characters/Senior_Staff/X.md"`
 - Soft delete: `source="/corpus/.../Bad_File.md", destination="/corpus/Trash/Bad_File.md"`
-- Case-only rename (supported): `source="/corpus/.../anna_keller.jpg", destination="/corpus/.../Anna_Keller.jpg"`
+- Case-only rename (two calls; a direct one is refused because Windows sees one file): `anna_keller.jpg` → `anna_keller_tmp.jpg`, then `anna_keller_tmp.jpg` → `Anna_Keller.jpg`
+
+## Filesystem Delete Tools (2)
+
+**Default to `Trash/` (see `move_file` above).** These two are permanent, with no undo. Use them only when the user asks for a permanent delete in those terms. The server asks the user to confirm each one and deletes nothing without a yes. When nothing was deleted, the error says why:
+- **The user declined or cancelled:** stop. Leave the item where it is; don't retry, and don't move it to `Trash/`.
+- **The client can't show the prompt** (Desktop chat couldn't as of 2026-12-28): say so and offer to move it to `Trash/` instead. Move it only if the user agrees.
+
+### `filesystem:delete_file`
+Permanently delete one file. Refuses folders and symbolic links.
+```
+params:
+  path: string (required)
+```
+
+### `filesystem:delete_directory`
+Permanently delete one empty folder. A folder holding anything, hidden files included, is refused; there is no recursive delete.
+```
+params:
+  path: string (required)
+```
 
 ## Filesystem Query Tools (6)
 
@@ -187,7 +227,10 @@ Recursive JSON tree of a path. Each entry has `name`, `type` (file|directory), a
 params:
   path: string (required)
   excludePatterns?: array[string]
+  depth?: integer
 ```
+**`depth`** limits how many levels are returned; omitted, the whole tree comes back. Set it on any large folder: the full tree of a corpus root can run to hundreds of thousands of characters.
+
 **Use case:** Full structural snapshots when working on a specific subtree (e.g. confirming the layout under a region folder before adding new content). The `Python/build_indexes.py` script uses `os.walk` internally; in Claude work `directory_tree` is most useful for verifying complex multi-level structures at once rather than repeated `list_directory` calls.
 
 ### `filesystem:search_files`
@@ -199,11 +242,11 @@ params:
   excludePatterns?: array[string]   — default []
 ```
 **Examples:**
-- `path="/corpus/World_Building/[Setting]", pattern="*.md"` — every .md in that setting and its subdirs
-- `path="/corpus", pattern="Briar*"` — every file starting with Briar
-- `path="/corpus/.../[Faction]", pattern="*.md", excludePatterns=["Trash"]` — with exclusion
+- `path="/corpus/World_Building/[Setting]", pattern="**/*.md"` — every .md in that setting and its subdirs
+- `path="/corpus", pattern="**/Briar*"` — every file starting with Briar
+- `path="/corpus/.../[Faction]", pattern="**/*.md", excludePatterns=["Trash"]` — with exclusion
 
-**⚠ Note:** Pattern is glob-style (`*.ext`, `**/*.ext`), NOT regex. Matches against filenames only — for body-content search, use `corpus-search:search_corpus` instead.
+**⚠ Note:** Start the pattern with `**/` to reach subfolders; a bare `*.md` matches only the folder in `path`. Matching is case-sensitive. Pattern is glob-style, NOT regex. Matches against filenames only — for body-content search, use `corpus-search:search_corpus` instead.
 
 ### `filesystem:list_allowed_directories`
 Returns the list of directories this server can access. No params.

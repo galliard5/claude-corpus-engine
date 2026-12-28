@@ -35,6 +35,35 @@ while it stays rare.
 
 ---
 
+## 2026-12-28
+
+### Changed
+
+> **Breaking — action required:** the pinned filesystem server moves to 2.6.0. From `Python/filesystem-mcp/`, run
+> `docker build -t mcp/filesystem:2.6.0 .` then `docker tag mcp/filesystem:2.6.0 mcp/filesystem:latest`, then fully
+> quit and restart Claude Desktop. Until you do, the four new tools below that the session docs now list will be
+> missing.
+
+- **The filesystem MCP is now 2.6.0, up from 2026.8.31.** Upstream returned to semantic versions, so the smaller
+  number is the newer one.
+  - **New tools:** `append_file`, `copy_file`, `delete_file` and `delete_directory`, plus a `depth` limit on
+    `directory_tree`.
+  - **Deletes ask first.** The two delete tools are permanent. The server asks the user to confirm each one and
+    refuses when the client can't show the prompt. Moving files to `Trash/` is still the rule for ordinary deletes.
+  - **Large reads are refused.** Reading a whole file over 4 MiB is now an error; `head` and `tail` still work.
+  - **Safer edits.** `edit_file` keeps a file's CRLF line endings, no longer loses edits when several calls hit one
+    file at once, and refuses an empty `oldText`.
+  - The September schema patch is gone, because the server now declares JSON Schema 2020-12 itself.
+
+### Fixed
+
+- **`check_filesystem_update.py` reports new releases again.** It compared date versions with semantic versions as
+  plain numbers, so it said "UP TO DATE" for every release from 1.0.0 (2026-10-11) onward. A version it can't rank
+  as newer is now reported as `CHECK BY HAND`. It no longer watches the SDK pull request, which was closed unmerged.
+- **Two wrong claims about the filesystem tools in the session docs.** A bare `*.md` in `search_files` matches only
+  the top folder, so the examples now use `**/*.md`. A rename that changes only letter case is refused on a Windows
+  host, so the docs now give the two-step version.
+
 ## 2026-12-18
 
 ### Added

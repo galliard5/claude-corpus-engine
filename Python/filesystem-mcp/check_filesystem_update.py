@@ -1,22 +1,22 @@
 # name: Filesystem MCP Update Checker
 # keywords: [filesystem, mcp, docker, version-check, update, scheduled-task]
-# description: Compares the @modelcontextprotocol/server-filesystem version pinned in ./Dockerfile against npm's 'latest' dist-tag; writes UPDATE_STATUS.txt and pops a Windows notification when a newer release exists. Read-only — modifies no source files.
+# description: Compares the @modelcontextprotocol/server-filesystem version pinned in ./Dockerfile against npm's 'latest' dist-tag; writes UPDATE_STATUS.txt and pops a Windows notification when a newer release exists or the two can't be ordered. Read-only — modifies no source files.
 #
 # Intended to run weekly via a Windows Scheduled Task (interactive session, so the
 # notification is visible). On a newer release it pops a message box and records the
 # result in UPDATE_STATUS.txt next to this script. A code-claude session then reads that
-# file to drive the actual upgrade: review patch notes -> rebuild image -> retag config.
+# file to drive the actual upgrade: review patch notes -> rebuild image -> retag :latest.
 #
-# While the Dockerfile carries its temporary JSON-Schema-dialect PATCH block, it also
-# watches for the upstream fix that makes the patch removable: MCP TypeScript SDK PR
-# modelcontextprotocol/typescript-sdk#2085 merged AND a 1.x SDK release published after
-# the merge. server-filesystem depends on sdk ^1.30.0, so that release reaches us on a
-# plain rebuild — no new server-filesystem version needed. Once the PATCH block is
-# removed from the Dockerfile, these extra checks switch themselves off.
+# Version order: upstream has used three numbering schemes, in this order in time:
+# 0.x, then dates (2025.1.14 to 2026.8.31), then semantic versions from 1.0.0
+# (2026-10-11). A plain numeric comparison ranks every date above every semantic
+# version, so version_key() compares the scheme first and the numbers second.
 #
-# Network: unauthenticated GETs to registry.npmjs.org (server-filesystem 'latest';
-# while patched, also the @modelcontextprotocol/sdk packument) and, while patched, one
-# to api.github.com (PR #2085 state). No other egress.
+# "UP TO DATE" is reported only when pinned and latest are identical, pre-releases
+# included. If they differ, and latest doesn't rank higher or either one isn't three
+# plain numbers (2.6.0-rc.1, say), the status is CHECK BY HAND, with a popup.
+#
+# Network: one unauthenticated GET to registry.npmjs.org. No other egress.
 #
 # Command line arguments:
 #   --no-pause:     Skip end-of-run pause (for the scheduled/automation path)
@@ -25,6 +25,9 @@
 #
 # changed 2026-09-26: added the SDK schema-dialect fix watch (PR #2085 + SDK 1.x
 #   release after merge), active only while the Dockerfile has its PATCH block.
+# changed 2026-12-28: fixed "UP TO DATE" being reported for every release since 1.0.0
+#   (2026-10-11), because 2026.8.31 compared as newer than 2.6.0. Added the CHECK BY
+#   HAND status. Removed the SDK fix watch along with the Dockerfile patch it served.
 
 import argparse
 import json
@@ -37,12 +40,13 @@ from datetime import datetime
 from pathlib import Path
 
 NPM_LATEST_URL = "https://registry.npmjs.org/@modelcontextprotocol/server-filesystem/latest"
-SDK_PACKUMENT_URL = "https://registry.npmjs.org/@modelcontextprotocol/sdk"
-SDK_FIX_PR_URL = "https://api.github.com/repos/modelcontextprotocol/typescript-sdk/pulls/2085"
-PATCH_MARKER = "PATCH (temporary)"
 HERE = Path(__file__).resolve().parent
 DOCKERFILE = HERE / "Dockerfile"
 STATUS_FILE = HERE / "UPDATE_STATUS.txt"
+
+UP_TO_DATE = "UP TO DATE"
+UPDATE_AVAILABLE = "UPDATE AVAILABLE"
+CHECK_BY_HAND = "CHECK BY HAND"
 
 DETACHED_PROCESS = 0x00000008
 # MB_ICONINFORMATION | MB_SYSTEMMODAL | MB_SETFOREGROUND
@@ -62,75 +66,57 @@ def notify(title, text):
 
 
 def parse_pinned_version():
-    """Read the pinned version straight from the Dockerfile (single source of truth)."""
+    """Read the pinned version straight from the Dockerfile (single source of truth).
+
+    Takes the whole pin, suffix included, so 2.6.0-rc.1 isn't mistaken for 2.6.0.
+    compare_versions() sends anything it doesn't recognise to CHECK BY HAND.
+    """
     text = DOCKERFILE.read_text(encoding="utf-8")
-    m = re.search(r"server-filesystem@([0-9][0-9.]*)", text)
+    m = re.search(r"server-filesystem@([^\s\"'\\;&|]+)", text)
     if not m:
         raise ValueError(f"Could not find a pinned version in {DOCKERFILE}")
     return m.group(1)
 
 
-def fetch_json(url, timeout=10):
-    req = urllib.request.Request(url, headers={"Accept": "application/json",
-                                               "User-Agent": "filesystem-mcp-update-check"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.load(resp)
-
-
 def fetch_latest_version():
-    return fetch_json(NPM_LATEST_URL)["version"]
+    req = urllib.request.Request(NPM_LATEST_URL, headers={"Accept": "application/json",
+                                                          "User-Agent": "filesystem-mcp-update-check"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)["version"]
 
 
-def is_patched():
-    return PATCH_MARKER in DOCKERFILE.read_text(encoding="utf-8")
+def version_key(v):
+    """Version -> (scheme, numbers), ordered the way upstream released them.
 
-
-def check_sdk_fix():
-    """Return (status_line, alert_or_None) for the upstream schema-dialect fix.
-
-    The fix counts as released once PR #2085 is merged and a stable 1.x SDK version
-    was published after the merge. A PR closed without merging is also an alert: the
-    fix may have landed some other way, and a human should look at issue #2084.
+    Scheme 0 is 0.x, 1 is the date versions, 2 is semantic versions from 1.0.0.
+    Raises ValueError for anything that isn't three plain numbers.
     """
-    pr = fetch_json(SDK_FIX_PR_URL)
-    if pr.get("state") == "closed" and not pr.get("merged"):
-        msg = "SDK PR #2085 was CLOSED WITHOUT MERGING - check typescript-sdk#2084 by hand"
-        return msg, msg
-    if not pr.get("merged"):
-        return "SDK fix (PR #2085): not merged yet - keep the Dockerfile PATCH", None
-
-    merged_at = pr["merged_at"]  # ISO-8601 UTC; compares as a string against npm 'time'
-    pack = fetch_json(SDK_PACKUMENT_URL, timeout=30)
-    times = pack.get("time", {})
-    later = [v for v in pack.get("versions", {})
-             if v.startswith("1.") and "-" not in v and times.get(v, "") > merged_at]
-    if not later:
-        return f"SDK fix (PR #2085): merged {merged_at[:10]}, no 1.x release since", None
-    newest = max(later, key=vtuple)
-    msg = (f"SDK FIX RELEASED: PR #2085 merged {merged_at[:10]}, sdk {newest} published since. "
-           f"Rebuild WITHOUT the Dockerfile PATCH sed and confirm the build probe passes.")
-    return msg, msg
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", v)
+    if not m:
+        raise ValueError(f"unrecognised version: {v}")
+    nums = tuple(int(p) for p in m.groups())
+    scheme = 0 if nums[0] == 0 else 1 if nums[0] >= 2000 else 2
+    return scheme, nums
 
 
-def vtuple(v):
-    """Version -> comparable tuple of ints; non-numeric parts fall back to 0."""
-    parts = []
-    for p in v.split("."):
-        try:
-            parts.append(int(p))
-        except ValueError:
-            parts.append(0)
-    return tuple(parts)
+def compare_versions(pinned, latest):
+    """-> UP_TO_DATE, UPDATE_AVAILABLE or CHECK_BY_HAND."""
+    if pinned == latest:
+        return UP_TO_DATE
+    try:
+        newer = version_key(latest) > version_key(pinned)
+    except ValueError:
+        return CHECK_BY_HAND
+    return UPDATE_AVAILABLE if newer else CHECK_BY_HAND
 
 
-def write_status(checked, pinned, latest, status, extra=()):
+def write_status(checked, pinned, latest, status):
     STATUS_FILE.write_text(
         "Filesystem MCP version check\n"
         f"Checked: {checked}\n"
-        f"Pinned (running): {pinned}\n"
-        f"Latest (npm):     {latest}\n"
-        f"Status: {status}\n"
-        + "".join(f"{line}\n" for line in extra),
+        f"Pinned (Dockerfile): {pinned}\n"
+        f"Latest (npm):        {latest}\n"
+        f"Status: {status}\n",
         encoding="utf-8",
     )
 
@@ -166,35 +152,25 @@ def main():
         print(f"Runtime: {time.time() - start:.2f}s")
         return
 
-    alerts = []
-    if vtuple(latest) > vtuple(pinned):
-        status = "UPDATE AVAILABLE"
-        print(f"{status}: pinned {pinned} -> latest {latest}")
-        alerts.append(f"A newer @modelcontextprotocol/server-filesystem is out.\n"
-                      f"Running (pinned): {pinned}\n"
-                      f"Latest (npm):     {latest}")
-    else:
-        status = "UP TO DATE"
-        print(f"{status}: pinned {pinned}, latest {latest}")
+    status = compare_versions(pinned, latest)
+    print(f"{status}: pinned {pinned}, latest {latest}")
 
-    extra = []
-    if is_patched():
-        try:
-            line, alert = check_sdk_fix()
-        except Exception as e:
-            # Same policy as the npm check: record a transient failure, don't popup.
-            line, alert = f"SDK fix check FAILED ({e})", None
-        print(line)
-        extra.append(line)
-        if alert:
-            alerts.append(alert)
+    if status != UP_TO_DATE and not args.quiet:
+        if status == UPDATE_AVAILABLE:
+            title = "Filesystem MCP update available"
+            lead = "A newer @modelcontextprotocol/server-filesystem is out."
+        else:
+            title = "Filesystem MCP version needs a look"
+            lead = ("npm's latest @modelcontextprotocol/server-filesystem differs from the pinned "
+                    "version, but this check can't tell that it's newer. The pin may be a "
+                    "pre-release, 'latest' may have moved back, or the numbering may have changed.")
+        notify(title,
+               f"{lead}\n"
+               f"Pinned (Dockerfile): {pinned}\n"
+               f"Latest (npm):        {latest}"
+               "\n\nBring this to a code-claude session to review.")
 
-    if alerts and not args.quiet:
-        notify("Filesystem MCP update available",
-               "\n\n".join(alerts)
-               + "\n\nBring this to a code-claude session to review and upgrade.")
-
-    write_status(checked, pinned, latest, status, extra)
+    write_status(checked, pinned, latest, status)
     print(f"Status written to {STATUS_FILE}")
     print(f"Runtime: {time.time() - start:.2f}s")
 

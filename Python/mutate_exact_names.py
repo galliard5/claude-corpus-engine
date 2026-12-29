@@ -15,6 +15,7 @@ Command line arguments:
 
 # changed 2026-12-28: created with the exact-name rule.
 # changed 2026-12-28: Codex's review of the first version: its three escaped faults, the deadline, the word count.
+# changed 2026-12-28: Codex's second review: faults for the one-pass comparison in place of the batched one's.
 """
 
 import argparse
@@ -48,25 +49,35 @@ MUTANTS = [
     ("the declared tokenizer read past a comment", 'return bool(row) and " ".join(row["sql"].split()) == _FTS_DECLARATION',
      "return \"tokenize = 'porter unicode61'\" in row['sql']"),
     # ---- what counts as the same name
-    ("stemming let in", "tokenize = 'unicode61')", "tokenize = 'porter unicode61')"),
-    ("accents kept apart", "tokenize = 'unicode61')", "tokenize = 'unicode61 remove_diacritics 0')"),
-    ("word counts never compared, any longer name counts", "if words == want for i", "if True for i"),
+    ("accents kept apart", "tokenize = 'unicode61')\")", "tokenize = 'unicode61 remove_diacritics 0')\")"),
+    ("names never compared, only counted", "lambda text: _words(text) == want", "lambda text: _words(text) and True"),
+    ("the same words in any order", "lambda text: _words(text) == want", "lambda text: sorted(_words(text)) == sorted(want)"),
+    ("the stored count not used", "CASE WHEN substr(d.sz, 2, ?) = ? THEN", "CASE WHEN substr(d.sz, 2, ?) = ? OR 1 THEN"),
+    ("the name read before its count", "AND CASE WHEN substr(", "AND same_name(c.c1) AND CASE WHEN substr("),
+    ("another column taken for the name", "same_name(c.c1) END", "same_name(c.c2) END"),
+    ("another column taken for the key", "c.c6 AS entry_key", "c.c0 AS entry_key"),
+    ("a mark splits a word", "learned[c] = term[1:-1]", "learned[c] = term[1:-1] or ' '"),
+    ("half of each block never learned", "    learned = {}\n", "    block, learned = block[:128], {}\n"),
+    ("the folding table never emptied", "if len(self) >= self._MOST:", "if False:"),
     ("the stored count read from the wrong column", "substr(d.sz, 2, ?)", "substr(d.sz, 1, ?)"),
     ("long names' counts read as one byte", "return bytes([n]) if n < 128 else bytes([0x80 | n >> 7, n & 0x7F])",
      "return bytes([n & 0x7F])"),
-    ("only the first 49 names compared", "    names = list(close)\n", "    names = list(close)[:49]\n"),
+    ("only the first 49 rows considered", "            total += 1\n", "            total += 1\n            if total > 49:\n                break\n"),
     # ---- order, filters and scores
-    ("a filter dropped when finding", "WHERE d.id = f.rowid) = ?{where}\",", "WHERE d.id = f.rowid) = ?{where}\"[:-len(where) or None],"),
-    ("filters dropped altogether", "_exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit, guard)\n",
-     "_exact_name_rows(conn, query, _wrap_query(query), [], [], limit, guard)\n"),
-    ("scored by the narrower query", "    rows = _fts_lane(conn, match_expr, subquery_filters + [",
-     """    rows = _fts_lane(conn, f'{match_expr} AND name : "{" ".join(want)}"', subquery_filters + ["""),
+    ("the filters dropped", "= _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit)\n",
+     "= _exact_name_rows(conn, query, _wrap_query(query), [], [], limit)\n"),
+    ("shown with a narrower query's score", "    rows = _fts_lane(conn, match_expr, [",
+     """    rows = _fts_lane(conn, f'{match_expr} AND name : "{" ".join(want)}"', ["""),
+    ("chosen without the score", "yield row[\"rank\"], row", "yield 0, row"),
+    ("chosen without the key", "row[\"entry_key\"], row[\"rowid\"]\n", "-row[\"rowid\"], row[\"rowid\"]\n"),
+    ("the worst kept", "heapq.nsmallest(limit", "heapq.nlargest(limit"),
+    ("the ordinary list skipped one row early", "len(exact[0]) >= limit else", "len(exact[0]) >= limit - 1 else"),
     ("ties reversed", 'ties=", f.entry_key")', 'ties=", f.entry_key DESC")'),
     ("ties left to chance", 'ties=", f.entry_key")', 'ties=", -f.rowid")'),
     ("ordered by the printed score", "ORDER BY rank{ties}", "ORDER BY round(rank, 2){ties}"),
-    ("applied after the cut", "            scored = _exact_names_first(exact, total, scored, limit)",
+    ("applied after the cut", "            scored = _exact_names_first(*exact, scored, limit)",
      "            have = {r['rowid'] for r, _ in scored}\n"
-     "            scored = _exact_names_first([r for r in exact if r['rowid'] in have], total, scored, limit)"),
+     "            scored = _exact_names_first([r for r in exact[0] if r['rowid'] in have], exact[1], scored, limit)"),
     ("a row shown twice", ' for r, s in scored if r["rowid"] not in ids])[:limit]', " for r, s in scored])[:limit]"),
     ("the limit exceeded", ' for r, s in scored if r["rowid"] not in ids])[:limit]', ' for r, s in scored if r["rowid"] not in ids])'),
     ("the rest dropped", "    return (first + [(r, s) for r, s in scored if r[\"rowid\"] not in ids])[:limit]",
@@ -79,10 +90,9 @@ MUTANTS = [
     ("hidden rows not counted (chain)", "            if hidden:", "            if False:"),
     ("only the shown rows counted", '"exact_names": total,', '"exact_names": len(exact),'),
     # ---- the search's one deadline
-    ("no check before an answer goes back", "    _check_deadline(guard)\n    return rows, len(ids)", "    return rows, len(ids)"),
-    ("the second connection has no deadline", "        if guard is not None:\n            conn.set_progress_handler",
-     "        if False:\n            conn.set_progress_handler"),
-    ("no check between batches", "            _check_deadline(guard)\n            conn.execute(\"DELETE", "            conn.execute(\"DELETE"),
+    ("no check before an answer goes back", "        _check_deadline(guard)\n        if exact[0]:", "        if exact[0]:"),
+    ("checked only when a row has the name", "        _check_deadline(guard)\n        if exact[0]:\n",
+     "        if exact[0]:\n            _check_deadline(guard)\n"),
     ("the deadline not handed over (single)", "limit, exact_names, guard)\n", "limit, exact_names)\n"),
     ("the deadline not handed over (chain)", "per_layer + 1, exact_names, guard)[0]", "per_layer + 1, exact_names)[0]"),
     ("an abort that isn't recorded as a timeout", "if guard is not None and guard():", "if guard is not None and time.monotonic() > guard._deadline:"),

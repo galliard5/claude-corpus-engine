@@ -126,6 +126,7 @@ changed 2026-09-25: records with no source of their own but row references
 """
 
 import datetime
+import heapq
 import json
 import os
 import re
@@ -401,13 +402,14 @@ def _query_words(query: str) -> str:
 # ---------------------------------------------------------------------------
 
 # The declaration build_indexes.py gives corpus_fts. The rule stays off for any other, because it relies on two things in
-# it: the tokenizer, whose splitting _name_words reproduces without the stemming, and `name` being the second column,
-# whose word count is then the second number in corpus_fts_docsize.sz (FTS5 keeps one per column; an UNINDEXED one is 0).
+# it: the tokenizer, whose splitting _words reproduces without the stemming, and the order of the columns. The rule reads
+# two of the tables FTS5 keeps its data in, which is far quicker than asking corpus_fts row by row: in corpus_fts_docsize,
+# sz holds a word count per column (0 for an UNINDEXED one), so the name's is the second number; in corpus_fts_content the
+# columns are c0, c1 ..., so the name is c1 and the entry key c6. Both layouts are FTS5's documented file format.
 _FTS_DECLARATION = ("CREATE VIRTUAL TABLE corpus_fts USING fts5( path UNINDEXED, name, keywords, description, category, "
                     "content, entry_key UNINDEXED, tokenize = 'porter unicode61' )")
 # A longer query is not a name. It also keeps every word of the query far below the 32,768 bytes SQLite cuts a token at.
 _MAX_NAME_CHARS = 1000
-_NAME_BATCH = 500               # names handed to the tokenizer at once, with a deadline check between batches
 _QUOTED_RE = re.compile(r'"((?:[^"]|"")+)"')
 _BAREWORDS_RE = re.compile(r"[0-9A-Za-z_\x80-\U0010ffff]+(?:[ \t\r\n]+[0-9A-Za-z_\x80-\U0010ffff]+)*")
 
@@ -434,7 +436,8 @@ def _index_is_as_declared(conn) -> bool:
 
 
 def _check_deadline(guard) -> None:
-    """Abort as SQLite does when the search's one deadline has passed. For work done outside a SQLite statement."""
+    """Abort as SQLite does when the search's one deadline has passed: SQLite itself looks only while a long statement
+    runs, so a short last one could otherwise turn a late search into a success."""
     if guard is not None and guard():
         raise sqlite3.OperationalError("interrupted")
 
@@ -444,57 +447,83 @@ def _word_count_bytes(n: int) -> bytes:
     return bytes([n]) if n < 128 else bytes([0x80 | n >> 7, n & 0x7F])
 
 
-def _name_words(texts: list, guard=None) -> list:
-    """Each text's words as the index's tokenizer splits them, without its stemming step: SQLite's own unicode61, at the
-    defaults corpus_fts uses, so case and accents are ignored exactly as the index ignores them and nothing else is."""
-    conn = sqlite3.connect(":memory:")
-    try:
-        if guard is not None:
-            conn.set_progress_handler(guard, _PROGRESS_STEPS)
-        conn.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize = 'unicode61')")
-        conn.execute("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance')")
-        out = []
-        for start in range(0, len(texts), _NAME_BATCH):
-            batch = texts[start:start + _NAME_BATCH]
-            _check_deadline(guard)
-            conn.execute("DELETE FROM t")
-            conn.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", enumerate(batch))
-            words = [[] for _ in batch]
-            for doc, term in conn.execute("SELECT doc, term FROM v ORDER BY doc, offset"):
-                words[doc].append(term)
-            out += [tuple(w) for w in words]
-        return out
-    finally:
-        conn.close()
+class _Folding(dict):
+    """What the index's tokenizer makes of each character, as a str.translate table: a space for one that separates words,
+    nothing for a combining mark, the folded character for the rest. It is ASKED of SQLite's own unicode61, at the
+    defaults corpus_fts uses, a block of 256 characters at a time as blocks are first met, so case and accents are
+    ignored exactly as the index ignores them and nothing else is. unicode61 treats every character on its own, which
+    is what makes a table possible; test_exact_names.py checks the table and the tokenizer against each other."""
+    _MOST = 1 << 17                                      # characters kept: far more than any real set of names uses
+
+    def __missing__(self, char: int) -> str:
+        block = [c for c in range(char & ~0xFF, (char | 0xFF) + 1) if not 0xD800 <= c < 0xE000]
+        if char not in block:                            # half a surrogate pair: no stored text can hold one
+            return " "
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize = 'unicode61')")
+            conn.execute("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance')")
+            conn.execute("INSERT INTO t VALUES (?)", (" ".join(f"x{chr(c)}x" for c in block),))
+            terms = iter([r[0] for r in conn.execute("SELECT term FROM v ORDER BY offset")])
+        finally:
+            conn.close()
+        learned = {}
+        for c in block:
+            term = next(terms)
+            if term == "x":                              # split in two, so c separates words
+                next(terms)
+                learned[c] = " "
+            else:
+                learned[c] = term[1:-1]
+        if len(self) >= self._MOST:
+            self.clear()
+        self.update(learned)
+        return learned[char]
 
 
-def _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit, guard=None) -> tuple:
+_FOLDING = _Folding()
+
+
+def _words(text: str) -> list:
+    """A text's words as the index's tokenizer splits them, without its stemming step."""
+    return text.translate(_FOLDING).split()
+
+
+def _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit) -> tuple | None:
     """(the first `limit` rows, how many there are) of the rows that match the user's query, pass every filter and have
-    exactly the name the query consists of, by their full score for the USER'S query, then entry key; ([], 0) when the
-    query is not a name or no row has it. Every such row is considered, however far down the ordinary list it is.
-    `guard` is the search's own deadline: a common word can bring thousands of names to compare."""
+    exactly the name the query consists of, by their full score for the USER'S query, then entry key. None when
+    the rule doesn't apply: the query is not a name, or not this index. Every such row is considered, however far down the ordinary list it is.
+
+    A common word can bring thousands of names to compare, so it is one pass over the matching rows, inside the search's
+    own SQL and so under its deadline: the stored word count first, which rules out longer names unread, then the name,
+    then a score for the rows that have it. Only the best `limit` are kept."""
     name = _whole_name(query)
     if name is None or not _index_is_as_declared(conn):
-        return [], 0
-    want = _name_words([name], guard)[0]
+        return None
+    want = _words(name)
     if not want:
-        return [], 0
-    # The phrase and the stored word count leave the rows whose whole name has the query's words up to stemming, without
-    # reading any other name. Those names are compared unstemmed, each distinct one once.
+        return None
     where = "".join(f"\n  AND {f}" for f in subquery_filters)
     size = _word_count_bytes(len(want))
-    close: dict = {}
-    for row in conn.execute(
-            f"SELECT f.rowid AS rowid, f.name AS name FROM corpus_fts f WHERE corpus_fts MATCH ?\n"
-            f"  AND (SELECT substr(d.sz, 2, ?) FROM corpus_fts_docsize d WHERE d.id = f.rowid) = ?{where}",
-            [f'{match_expr} AND name : "{" ".join(want)}"', len(size), size] + subquery_params):
-        close.setdefault(row["name"], []).append(row["rowid"])
-    names = list(close)
-    ids = [i for nm, words in zip(names, _name_words(names, guard)) if words == want for i in close[nm]] if names else []
-    rows = _fts_lane(conn, match_expr, subquery_filters + ["+f.rowid IN (SELECT value FROM json_each(?))"],
-                     subquery_params + [json.dumps(ids)], limit, ties=", f.entry_key") if ids else []
-    _check_deadline(guard)
-    return rows, len(ids)
+    conn.create_function("same_name", 1, lambda text: _words(text) == want, deterministic=True)
+    total = 0
+
+    def same():
+        nonlocal total
+        # CROSS JOIN keeps the matching rows first. CASE, because SQLite is free to run the terms of an AND in any order
+        # and could otherwise read and compare every name.
+        for row in conn.execute(
+                f"SELECT {_BM25_WEIGHTS} AS rank, c.c6 AS entry_key, f.rowid AS rowid FROM corpus_fts f\n"
+                f"CROSS JOIN corpus_fts_docsize d ON d.id = f.rowid CROSS JOIN corpus_fts_content c ON c.id = f.rowid\n"
+                f"WHERE corpus_fts MATCH ? AND CASE WHEN substr(d.sz, 2, ?) = ? THEN same_name(c.c1) END{where}",
+                [match_expr, len(size), size] + subquery_params):
+            total += 1
+            yield row["rank"], row["entry_key"], row["rowid"]
+
+    ids = [rowid for _, _, rowid in heapq.nsmallest(limit, same())]
+    rows = _fts_lane(conn, match_expr, ["+f.rowid IN (SELECT value FROM json_each(?))"], [json.dumps(ids)], limit,
+                     ties=", f.entry_key") if ids else []
+    return rows, total
 
 
 def _exact_names_first(exact, total, scored, limit) -> list:
@@ -1267,8 +1296,13 @@ def _run_lanes(conn, mode, query, match_expr, subquery_filters, subquery_params,
     layer and never compares the scores it returns across layers. exact_names (off unless the caller says so: the
     corpus shares this function) puts rows named exactly what the query says first, within the search's own deadline,
     `guard`; a vector lane ignores it."""
+    exact = None
+    if exact_names and mode != "vector":
+        exact = _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit)
+
     if mode == "fts":
-        scored = [
+        # When rows with the exact name fill the whole list, nothing from the ordinary one can appear.
+        scored = [] if exact and len(exact[0]) >= limit else [
             (r, abs(r["rank"]))
             for r in _fts_lane(conn, match_expr, subquery_filters, subquery_params, limit)
         ]
@@ -1301,10 +1335,10 @@ def _run_lanes(conn, mode, query, match_expr, subquery_filters, subquery_params,
         scored = _rrf_fuse(fts_rows, vec_pairs, limit, vec_meta)
         score_label = "rrf"
 
-    if exact_names and mode != "vector":
-        exact, total = _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit, guard)
-        if exact:
-            scored = _exact_names_first(exact, total, scored, limit)
+    if exact is not None:
+        _check_deadline(guard)
+        if exact[0]:
+            scored = _exact_names_first(*exact, scored, limit)
     return scored, score_label
 
 

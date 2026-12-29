@@ -28,6 +28,8 @@ Command line arguments:
 # changed 2026-12-28: created with the exact-name rule.
 # changed 2026-12-28: Codex's review of the first version: TestEdges (full score, many near misses, long names, U+00A0,
 #   folding, the stored word count) and TestDeadline; an index declared any other way is left alone.
+# changed 2026-12-28: Codex's second review: the comparison is one pass inside the search's own SQL (many rows with the
+#   name, names of one length, the folding table against the tokenizer).
 """
 
 import argparse
@@ -300,7 +302,7 @@ class TestEdges(NameFixture):
                 self.assertNotIn("with exactly this name", out)
 
     def test_many_different_names_that_only_stem_alike(self):
-        m = self.module("stems", [rec(f"n{i:03}", "Coppers" + "!" * i) for i in range(srv._NAME_BATCH + 60)]
+        m = self.module("stems", [rec(f"n{i:03}", "Coppers" + "!" * i) for i in range(560)]
                         + [rec("whole", "Copper", FILL)])
         self.assertEqual(self.marked(self.new("copper", system=m, limit=3)), ["whole"])
 
@@ -343,18 +345,42 @@ class TestEdges(NameFixture):
             want = srv._word_count_bytes(len(words))
             self.assertEqual(stored[:len(want)], want, name[:40])
 
+    def test_the_stored_columns_are_the_name_and_the_key(self):
+        got = self.gen_rows("names", "SELECT f.name, c.c1, f.entry_key, c.c6 FROM corpus_fts f JOIN corpus_fts_content c "
+                                     "ON c.id = f.rowid")
+        self.assertGreater(len(got), 100)
+        self.assertEqual([r for r in got if r[0] != r[1] or r[2] != r[3]], [])
+
     def test_names_of_many_words(self):
         m = self.module("many", [rec(f"r{n}", " ".join(["w"] * n)) for n in (1, 2, 127, 128, 129, 300, 499)])
         for n in (1, 2, 127, 128, 129, 300, 499):
             self.assertEqual(self.marked(self.new('"' + " ".join(["w"] * n) + '"', system=m, limit=3)), [f"r{n}"])
 
-    def test_only_rows_the_filters_leave_are_compared(self):
-        with mock.patch.object(srv, "_name_words", side_effect=srv._name_words) as words:
-            self.new('"signal fire"')
-            self.assertEqual([len(c.args[0]) for c in words.call_args_list], [1, 1])      # the query, one distinct name
-            words.reset_mock()
-            self.new('"signal fire"', type_filter="nothing")
-            self.assertEqual([len(c.args[0]) for c in words.call_args_list], [1])         # the query only
+    def test_only_names_of_the_right_length_are_read(self):
+        m = self.module("lengths", [rec(f"n{i:03}", f"Copper gear {i}", "Copper.") for i in range(300)]
+                        + [rec("one", "Copper"), rec("near", "Coppers"), rec("not", "Tin", "Copper.")])
+        with mock.patch.object(srv, "_words", side_effect=srv._words) as words:
+            self.assertEqual(self.marked(self.new("copper", system=m)), ["one"])
+        self.assertEqual(words.call_args_list[0].args[0], "copper")
+        self.assertEqual(sorted(c.args[0] for c in words.call_args_list[1:]), ["Copper", "Coppers", "Tin"])
+
+    def test_many_rows_share_the_name(self):
+        """More than fit: the best by full score, then key, and all of them counted, whatever order they are stored in."""
+        lens = [(i * 37) % 11 for i in range(900)]
+        m = self.module("shared", [rec(f"s{(i * 611) % 900:03}", "Copper", "copper " * (n % 3) + "word " * n)
+                                   for i, n in enumerate(lens)] + [rec(f"o{i:03}", f"Copper {i}") for i in range(50)])
+        order = [k.split("/")[-1] for k, in self.gen_rows("shared",
+                 f"SELECT entry_key FROM corpus_fts WHERE corpus_fts MATCH 'copper' AND name = 'Copper' "
+                 f"ORDER BY {srv._BM25_WEIGHTS}, entry_key")]
+        self.assertEqual(len(order), 900)
+        for limit in (1, 2, 7, 60):
+            with self.subTest(limit=limit):
+                out = self.new("copper", system=m, limit=limit)
+                self.assertEqual(self.marked(out), order[:limit])
+                self.assertIn(f"(+{900 - limit} more with exactly this name", out)
+        rest = self.module("nearly", [rec(f"s{i}", "Copper") for i in range(4)] + [rec("other", "Copper gear")])
+        got = self.blocks(self.new("copper", system=rest, limit=5))
+        self.assertEqual([b[0] for b in got][4:], ["rec:things/other"])
 
 
 def vocab_words(texts):
@@ -375,7 +401,8 @@ TIMED_OUT = "[!] Search aborted: query exceeded the "
 
 
 class TestDeadline(NameFixture):
-    """The name comparison runs outside SQLite's own progress checks, so it must ask the search's one deadline itself."""
+    """A common word can bring thousands of names to compare: that work stops at the search's one deadline, and a search
+    that found out too late never reports success."""
 
     def expire_after(self, attr, calls):
         """Patch srv.<attr> so that the current search's deadline passes once it has been called `calls` times."""
@@ -394,67 +421,44 @@ class TestDeadline(NameFixture):
 
     def test_no_exact_name_after_the_deadline(self):
         m = self.module("near", [rec(f"n{i:04}", f"Copper gear {i}") for i in range(300)] + [rec("many", "Coppers")])
-        for calls in (1, 2):                                       # the query's own words; the near misses' words
-            with self.subTest(calls=calls), self.expire_after("_name_words", calls):
+        for calls in (1, 2):                                       # the query's own words; the near miss's words
+            with self.subTest(calls=calls), self.expire_after("_words", calls):
                 self.assertTrue(self.new("copper", system=m).startswith(TIMED_OUT))
         m = self.module("none", [rec(f"n{i:04}", f"Copper gear {i}") for i in range(300)])
-        with self.expire_after("_name_words", 1):                   # and with nothing left to compare
+        with self.expire_after("_words", 1):                        # and with nothing left to compare
             self.assertTrue(self.new("copper", system=m).startswith(TIMED_OUT))
 
     def test_an_exact_name_found_after_the_deadline(self):
         m = self.module("near", [rec(f"n{i:04}", f"Copper gear {i}") for i in range(300)] + [rec("whole", "Copper")])
-        for attr, calls in (("_name_words", 1), ("_name_words", 2), ("_fts_lane", 2)):
+        for attr, calls in (("_words", 1), ("_words", 2), ("_fts_lane", 1), ("_fts_lane", 2)):
             with self.subTest(attr=attr, calls=calls), self.expire_after(attr, calls):
                 self.assertTrue(self.new("copper", system=m).startswith(TIMED_OUT))
+
+    def test_the_comparison_itself_stops(self):
+        """Thousands of names of the right length: SQLite's own check ends the pass, long before the last name."""
+        for lab, name in (("alike", "Coppers"), ("equal", "Copper")):
+            m = self.module(lab, [rec(f"n{i:04}", name + "!" * (i % 40)) for i in range(4000)])
+            with self.subTest(lab=lab), self.expire_after("_words", 500):
+                with mock.patch.object(srv, "_words", side_effect=srv._words) as words:
+                    self.assertTrue(self.new("copper", system=m).startswith(TIMED_OUT))
+                self.assertLess(words.call_count, 2000)
 
     def test_a_later_chain_layer(self):
         cfg = make_layer(self.root, module="house", dirname="House", kind="homebrew", extends="names")
         bi.build_and_publish(self.root, self.index, cfg, build_vectors=False)
-        with mock.patch.object(srv, "_name_words", side_effect=srv._name_words) as words:
+        with mock.patch.object(srv, "_words", side_effect=srv._words) as words:
             self.run_on(srv, "brass lantern", chain="names,house")
             total = words.call_count
         self.assertGreaterEqual(total, 3)
-        with self.expire_after("_name_words", total):               # in the last layer searched
+        with self.expire_after("_words", total):               # in the last layer searched
             self.assertTrue(self.run_on(srv, "brass lantern", chain="names,house").startswith(TIMED_OUT))
 
-    def test_inside_one_batch(self):
-        """One batch, so the only check after the first can come from SQLite working on the second connection."""
-        import sqlite3
-        calls = []
-
-        def guard():
-            calls.append(1)
-            return len(calls) > 1
-        with self.assertRaises(sqlite3.OperationalError):
-            srv._name_words([" ".join(f"w{i}x{j}" for j in range(40)) for i in range(srv._NAME_BATCH)], guard)
-        self.assertEqual(len(calls), 2)
-
-    def test_between_batches(self):
-        import sqlite3
-        guard = srv._QueryGuard(3600)
-        calls = []
-
-        def deadline(g):
-            calls.append(g)
-            if len(calls) == 3:
-                raise sqlite3.OperationalError("interrupted")
-        with mock.patch.object(srv, "_check_deadline", deadline), self.assertRaises(sqlite3.OperationalError):
-            srv._name_words(["a"] * (srv._NAME_BATCH * 5), guard)
-        self.assertEqual(srv._name_words(["a b"] * 1201, guard), [("a", "b")] * 1201)
-
-    def test_the_second_connection_stops_too(self):
-        import sqlite3
-        guard = srv._QueryGuard(0)
-        with self.assertRaises(sqlite3.OperationalError):
-            srv._name_words([f"a b c d {i}" for i in range(5000)], guard)
-        self.assertTrue(guard.fired)
-
     def test_a_search_in_time_is_unaffected(self):
-        with self.expire_after("_name_words", 10 ** 9):
+        with self.expire_after("_words", 10 ** 9):
             self.assertIn(MARK, self.new("brass lantern"))
 
 
-LEFT_ALONE = ["brass OR lantern", "brass AND lantern", "brass NOT cursed", "brass lantern*", '"brass lantern" *',
+LEFT_ALONE = ["lantern brass", "brass OR lantern", "brass AND lantern", "brass NOT cursed", "brass lantern*", '"brass lantern" *',
               '"brass" "lantern"', '"brass" lantern', '"brass" + "lantern"', "(brass lantern)", '("brass lantern")',
               'name:"brass lantern"', "name:lantern", '^"brass lantern"', 'NEAR("brass lantern" "x")', "NOT", "AND",
               "brass-lantern", "lantern's", "rope (50 feet)", "salt, coarse", '"brass lantern', 'brass lantern"', '"',
@@ -648,7 +652,7 @@ class TestParts(unittest.TestCase):
             with self.subTest(q=q):
                 self.assertIsNotNone(srv._whole_name(q))
         for q in LEFT_ALONE:
-            if q in ("lantern", "kettle", "nosuchname", '"index car"', "thing brass lantern", "plain words that say nothing",
+            if q in ("lantern brass", "lantern", "kettle", "nosuchname", '"index car"', "thing brass lantern", "plain words that say nothing",
                      '"!!!"'):
                 continue
             with self.subTest(q=q):
@@ -658,8 +662,27 @@ class TestParts(unittest.TestCase):
     def test_the_word_split_agrees_with_this_files_own(self):
         texts = [r["name"] for r in THINGS] + ["Cafe\u0301", "ÀÉÎ õ", "a_b", "x²y", "½ cup", "№ 5", "a–b—c", "'tis",
                                                "naïve co-op", "Ωmega", "Жук", "日本 語", "", "!!!", "a\u00a0b", "Ǆ"]
-        got = srv._name_words(texts)
-        self.assertEqual([list(w) for w in got], [oracle_words(t) for t in texts])
+        self.assertEqual([srv._words(t) for t in texts], [oracle_words(t) for t in texts])
+
+    def test_the_word_split_agrees_with_the_tokenizer(self):
+        """The table is right only if unicode61 treats each character on its own. So: characters from every part of
+        Unicode, each inside a word, starting one and alone; then random mixtures with marks in every position."""
+        import random
+        cps = [c for c in [*range(1, 0x3100), *range(0x3100, 0x110000, 97)] if not 0xD800 <= c < 0xE000]
+        texts = [f"a{chr(c)}b {chr(c)}c {chr(c)}" for c in cps]
+        r = random.Random(7)
+        pool = [*"aB9_ -'", *"\u0301\u0345\u064b\u093c\u20d0\ufe20\u200d\u00a0\u0130\u00df\u212a\u01c4\uac00\ue000", "\U0001f642", "\U00010400"]
+        texts += ["".join(r.choice(pool) for _ in range(r.randrange(1, 12))) for _ in range(4000)]
+        bad = [t for t, w in zip(texts, vocab_words(texts)) if srv._words(t) != list(w)]
+        self.assertEqual(bad[:5], [])
+
+    def test_the_folding_table_stays_small(self):
+        table = srv._Folding()
+        table._MOST = 600
+        for text in ("Ab é", "Ωmega Жук", "日本 語", "Ab é", "½ cup\u0301", "Ωmega", "a\ud800b"):
+            self.assertEqual(text.translate(table).split(), text.translate(srv._FOLDING).split())
+            self.assertLess(len(table), 600 + 256)
+        self.assertEqual("Ab é".translate(table).split(), ["ab", "e"])
 
 
 def main():

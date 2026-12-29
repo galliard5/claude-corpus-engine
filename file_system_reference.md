@@ -284,6 +284,11 @@ module, its **representation** and its **authority** — and a `Source:` line wi
   record with `get_system_record`; never read a statistic out of a `Match:` line.** Records are full-text only, so
   `mode="vector"` over datasets alone returns nothing, by design; `hybrid` returns their lexical hits.
 
+**Exact names first.** With `system`, `campaign` or `chain`, in `fts` or `hybrid`: when the whole query is one name (plain
+words, or one `"quoted phrase"`), rows with exactly that name come first and carry `Exact name match`. Quote a name that
+holds punctuation. A plural or a longer name isn't exact. If more rows have that name than `limit` allows, a closing
+line counts the rest. Corpus searches and `mode="vector"` don't do this.
+
 `representation_filter` accepts one value or a comma list; an empty or invalid value, or using it without `system`,
 `campaign` or `chain`, is an error. With a chain it applies to every searched layer.
 

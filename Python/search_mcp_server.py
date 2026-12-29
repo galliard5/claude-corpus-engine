@@ -108,6 +108,11 @@ changed 2026-11-15: audit batch 3 — the two chain-search refusals that can onl
 changed 2026-12-18: type_filter documents "image" (images indexed by their stored prompt), and
   get_section says so when an image has no prompt instead of blaming the line limit.
 
+changed 2026-12-28: exact names first — in a module or chain search (never the corpus, never a "vector" request) whose
+  whole query is one name, rows with exactly that name come before all others, are marked, and are counted when they do
+  not all fit. Decided before the list is cut (_exact_name_rows); any other output is byte-identical
+  (test_exact_names.py runs the committed server beside this one).
+
 changed 2026-11-15: audit batch 4 — a vector chain search gives a layer with no vector table
   any of the query's words (_query_words), quoted, instead of the query as FTS syntax, which
   aborted the whole search on an apostrophe (C2); the module registry is read with the corpus
@@ -385,6 +390,93 @@ def _query_words(query: str) -> str:
     query has no such word. Used only for a chain layer that a vector search falls back to FTS on (audit C2)."""
     words = dict.fromkeys(w.casefold() for w in re.findall(r"\w+", query or "") if len(w) > 1)
     return " OR ".join(f'"{w}"' for w in words)
+
+
+# ---------------------------------------------------------------------------
+# Exact names
+#
+# BM25 has no notion of "this IS the thing asked for": a short row whose longer name contains the words can outrank
+# the row that has exactly that name. So when a whole query is one name, rows with that name go first. The rule knows
+# nothing about any system's content. System_Documentation/Search_Server.md § Exact names first.
+# ---------------------------------------------------------------------------
+
+# The tokenizer corpus_fts is built with (build_indexes.py). Names are compared by its splitting, without the stemming.
+_NAME_TOKENIZER = "porter unicode61"
+_QUOTED_RE = re.compile(r'"((?:[^"]|"")+)"')
+_BAREWORDS_RE = re.compile(r"[0-9A-Za-z_\x80-\U0010ffff]+(?:[ \t\r\n]+[0-9A-Za-z_\x80-\U0010ffff]+)*")
+
+
+def _whole_name(query: str) -> str | None:
+    """The name a query consists of, when the whole query is one complete quoted phrase (whose inside is plain text, a
+    doubled quote being a quote mark) or plain words with no FTS5 operator; otherwise None. Judged on the user's text."""
+    q = (query or "").strip()
+    m = _QUOTED_RE.fullmatch(q)
+    if m:
+        return m[1].replace('""', '"')
+    if _BAREWORDS_RE.fullmatch(q) and not {"AND", "OR", "NOT", "NEAR"} & set(q.split()):
+        return q
+    return None
+
+
+def _index_splits_names_as_known(conn) -> bool:
+    """True if corpus_fts declares the tokenizer _name_words reproduces; the rule stays off for any other."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='corpus_fts'").fetchone()
+    m = re.search(r"""tokenize\s*=\s*(['"])(.*?)\1""", row["sql"] if row else "")
+    return bool(m) and " ".join(m[2].split()) == _NAME_TOKENIZER
+
+
+def _name_words(texts: list) -> list:
+    """Each text's words as the index's tokenizer splits them, without its stemming step: SQLite's own unicode61, at the
+    defaults corpus_fts uses, so case and accents are ignored exactly as the index ignores them and nothing else is."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize = 'unicode61')")
+        conn.execute("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance')")
+        conn.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", enumerate(texts))
+        out = [[] for _ in texts]
+        for doc, term in conn.execute("SELECT doc, term FROM v ORDER BY doc, offset"):
+            out[doc].append(term)
+        return [tuple(w) for w in out]
+    finally:
+        conn.close()
+
+
+def _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params) -> list:
+    """Every row that matches the user's query, passes every filter and has exactly the name the query consists of, by
+    its full score for the USER'S query, then entry key; [] when the query is not a name or no row has it. No limit:
+    the caller cuts, so a row far down the ordinary list is still found."""
+    name = _whole_name(query)
+    if name is None or not _index_splits_names_as_known(conn):
+        return []
+    want = _name_words([name])[0]
+    if not want:
+        return []
+    # A phrase search of the name column only proposes candidates (it stems, and matches inside longer names).
+    where = "".join(f"\n  AND {f}" for f in subquery_filters)
+    candidates = conn.execute(
+        f"SELECT f.rowid AS rowid, f.name AS name FROM corpus_fts f WHERE corpus_fts MATCH ?{where}",
+        [f'{match_expr} AND name : "{" ".join(want)}"'] + subquery_params).fetchall()
+    ids = [c["rowid"] for c, words in zip(candidates, _name_words([c["name"] for c in candidates])) if words == want]
+    if not ids:
+        return []
+    rows = _fts_lane(conn, match_expr, subquery_filters + ["+f.rowid IN (SELECT value FROM json_each(?))"],
+                     subquery_params + [json.dumps(ids)], len(ids))
+    rows.sort(key=lambda r: (r["rank"], r["entry_key"]))
+    return rows
+
+
+def _exact_names_first(exact, scored, limit) -> list:
+    """The exact-name rows, then `scored` in its own order without them, cut to limit. An exact row keeps its lexical
+    score and says so: in hybrid it may never have been in the fused list, so it has no fused score to show."""
+    ids = {r["rowid"] for r in exact}
+    first = [({**r, "exact_names": len(exact), "score_label": "score"}, abs(r["rank"])) for r in exact]
+    return (first + [(r, s) for r, s in scored if r["rowid"] not in ids])[:limit]
+
+
+def _hidden_exact_names(rows) -> int:
+    """How many rows with exactly the searched name are not among the rows shown."""
+    shown = [r["exact_names"] for r in rows if r.get("exact_names")]
+    return shown[0] - len(shown) if shown else 0
 
 
 # ---------------------------------------------------------------------------
@@ -795,12 +887,15 @@ def _format_results(query, header_suffix, scored_rows, score_label, manifests=No
     lines = [f"Found {len(scored_rows)} result(s) for: {query}{header_suffix}", ""]
     records = False
     for i, (row, score) in enumerate(scored_rows, 1):
-        lines.append(f"{i}. [{score_label}: {score:.2f}] {row['path']}")
+        lines.append(f"{i}. [{row.get('score_label', score_label)}: {score:.2f}] {row['path']}")
         body, is_record = _hit_lines(row, system, manifests)
         lines += body
         records = records or is_record
         lines.append("")
 
+    hidden = _hidden_exact_names([row for row, _ in scored_rows])
+    if hidden:
+        lines.append(f"(+{hidden} more with exactly this name, not shown. Raise limit, or narrow with a filter.)")
     if manifests:
         lines.append(
             "(~N = estimated tokens. For the files listing Sections, "
@@ -838,6 +933,8 @@ def _hit_lines(row, system, manifests) -> tuple:
         records = row["representation"] == "dataset"
     if row.get("name"):
         lines.append(f"   Name: {row['name']}")
+    if row.get("exact_names"):
+        lines.append("   Exact name match")
     if row.get("keywords"):
         lines.append(f"   Keywords: {row['keywords']}")
     if row.get("description"):
@@ -882,6 +979,9 @@ def search_corpus(
                  down"). Query is free text, not FTS5 syntax.
         "hybrid" fuses fts + vector with Reciprocal Rank Fusion — best general
                  recall; rewards documents both lanes agree on.
+
+    With system, campaign or chain, a query that is just a name (plain words, or one "quoted phrase") lists the rows
+    with exactly that name first, marked "Exact name match" ("fts" and "hybrid" only).
 
     If vector/hybrid is requested but the embedding deps or the corpus_vec table
     aren't present, the search falls back to fts and says so in the output.
@@ -1010,6 +1110,7 @@ def search_corpus(
         mode = "fts"
         fallback_note = "dataset records are full-text only - lexical lane"
 
+    exact_names = bool(system) and mode != "vector"        # the mode ASKED FOR: a vector request stays one on fallback
     needs_vectors = mode in ("vector", "hybrid")
     if needs_vectors and not embedding.AVAILABLE:
         fallback_note = "vector lane unavailable (deps not installed) - using fts"
@@ -1036,7 +1137,7 @@ def search_corpus(
             needs_vectors = False
 
         scored, score_label = _run_lanes(conn, mode, query, match_expr, subquery_filters, subquery_params,
-                                         vec_filters, vec_params, limit)
+                                         vec_filters, vec_params, limit, exact_names)
 
         # Must happen before the connection closes; only touches displayed rows.
         manifests = (
@@ -1129,9 +1230,10 @@ def _filter_suffixes(category_filter, type_filter, missing_filter, reps) -> list
 
 
 def _run_lanes(conn, mode, query, match_expr, subquery_filters, subquery_params, vec_filters, vec_params,
-               limit) -> tuple:
+               limit, exact_names=False) -> tuple:
     """(scored rows, score label) from ONE open database, in its own ranking. A chain search calls this once per
-    layer and never compares the scores it returns across layers."""
+    layer and never compares the scores it returns across layers. exact_names (off unless the caller says so: the
+    corpus shares this function) puts rows named exactly what the query says first; a vector lane ignores it."""
     if mode == "fts":
         scored = [
             (r, abs(r["rank"]))
@@ -1165,6 +1267,11 @@ def _run_lanes(conn, mode, query, match_expr, subquery_filters, subquery_params,
         vec_meta = _fetch_display(conn, vec_only_ids, vec_filters, vec_params)
         scored = _rrf_fuse(fts_rows, vec_pairs, limit, vec_meta)
         score_label = "rrf"
+
+    if exact_names and mode != "vector":
+        exact = _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params)
+        if exact:
+            scored = _exact_names_first(exact, scored, limit)
     return scored, score_label
 
 
@@ -1222,6 +1329,7 @@ def _chain_search(query, limit, per_layer, mode, category_filter, type_filter, m
     if mode == "vector" and dataset_only:
         return (f"No vector-eligible rows for: {query} [representation: dataset] — dataset records are indexed for "
                 f"full-text search only. Use mode=\"fts\" or \"hybrid\".")
+    exact_names = mode != "vector"                  # the mode ASKED FOR: a vector request stays one on fallback
     notes = []
     if mode == "hybrid" and dataset_only:
         mode = "fts"
@@ -1292,7 +1400,7 @@ def _chain_search(query, limit, per_layer, mode, category_filter, type_filter, m
                         continue
                     lane_filters = _filters(words, category_filter, type_filter, missing_filter, reps)
                     lane_notes[l.module] = "no vector table - fts on any of the query's words"
-            results[l.module] = _run_lanes(conn, lane_mode, query, *lane_filters, per_layer + 1)[0]
+            results[l.module] = _run_lanes(conn, lane_mode, query, *lane_filters, per_layer + 1, exact_names)[0]
         counts = [min(len(results[l.module]), per_layer) for l in order]
         slots, need = rules_chain.allocate(counts, limit, per_layer)
         given = dict(zip([l.module for l in order], slots or counts))
@@ -1363,6 +1471,10 @@ def _chain_search(query, limit, per_layer, mode, category_filter, type_filter, m
                 else:
                     lines.append(f"   Fetch: get_section(path=\"{row['path']}\", system=\"{l.module}\", "
                                  f"expected_build=\"{l.build_id}\")")
+            hidden = _hidden_exact_names([row for row, _ in shown[l.module]])
+            if hidden:
+                lines.append(f"   (+{hidden} more with exactly this name, not shown. Raise limit or per_layer, or "
+                             f"narrow with a filter.)")
         if any(manifests.values()):
             lines += ["", "(~N = estimated tokens. For the files listing Sections, get_section(path, heading, system, "
                           "expected_build) returns one section instead of the whole file.)"]

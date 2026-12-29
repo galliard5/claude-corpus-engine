@@ -318,6 +318,7 @@ Vector/hybrid require the index to have been built with embeddings; if absent th
 
 **Reading the results:**
 - **Rank is similarity, not relevance.** A high score means the document resembles the *query* — lexically in `fts`, semantically in `vector`/`hybrid`. The semantic lanes in particular return thematic neighbours with no causal connection to what you're working on. Judge each hit on its content, not its position in the list.
+- **In a rules search, a name finds its record first.** With `system`, `campaign` or `chain`, a query that is only a name lists rows with exactly that name first, marked `Exact name match`. Quote a name that holds punctuation.
 - **Empty is a weak answer.** No results means *this query* didn't find it — not that it isn't there. A stale index, keyword-only matching in `fts`, or a scope exclusion all return nothing for material that exists. Check freshness with `corpus-search:index_status`, retry in `vector`/`hybrid` or with different wording, and check whether the thing would live outside the indexed scope at all. A confirmed absence means the thing is unestablished and the gap is still not yours to fill; an unconfirmed one establishes nothing, and acting on it is how an existing record gets overwritten by an invented replacement.
 - **Retrieving something doesn't make it live.** For session use, see `Core_Rules/epistemics.md` > *Retrieval is not salience* — a file opened during prep or play is not thereby part of the scene.
 

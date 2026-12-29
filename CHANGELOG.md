@@ -54,6 +54,10 @@ while it stays rare.
   - **Safer edits.** `edit_file` keeps a file's CRLF line endings, no longer loses edits when several calls hit one
     file at once, and refuses an empty `oldText`.
   - The September schema patch is gone, because the server now declares JSON Schema 2020-12 itself.
+- **Rules searches list an exact name first.** When a module or chain search is just a name, such as `Lantern`, the
+  record with exactly that name now comes before longer names that contain it, such as `Cursed Lantern`, and is marked
+  `Exact name match`. Corpus searches and `mode="vector"` are unchanged. To get it, run
+  `docker compose up -d --build corpus-search` from `Python/`. No index rebuild is needed.
 - **`gm_rules.md` requires a cause for every complication.** The default `pacing_bias: escalation` asked for
   complications without asking where they came from. Each one must now follow from something already in play, under
   either pacing setting. The cause can stay hidden from the player, but the GM has to know it and record it.

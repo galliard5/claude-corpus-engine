@@ -122,6 +122,31 @@ All filters compose with AND and apply across every mode. Combine any or all in 
 
 **Vector similarity score:** L2 distance on the (unit-norm) embeddings is mapped to `1 - dist/2`, giving a 0–1 similarity where higher is better — consistent with the "higher = better" convention of the BM25 magnitude.
 
+### Exact names first
+
+In a module search (`system=`) and in every searched layer of a chain, **when the whole query is one name, rows with
+exactly that name come first.** BM25 alone doesn't do this: with a base record `Lantern` and a short variant
+`Cursed Lantern`, a search for `lantern` can list the variant above the base.
+
+- **When it applies.** `fts` and `hybrid`, and a query that is one complete quoted phrase, or plain words with none of the
+  operators `AND`, `OR`, `NOT`, `NEAR`. Inside the quotes everything is plain text, so `"Rope (50 feet)"` is a name. Any
+  other syntax leaves the search as it was. A `vector` request never uses the rule, even when it falls back to `fts`.
+  **The corpus search never uses it.**
+- **What counts as the same name.** The same words in the same order, split as the index's tokenizer splits them and
+  *without* its stemming: case, accents and punctuation don't matter, a plural or an extra word does. SQLite's own
+  `unicode61` does the splitting, so nothing is folded that the index doesn't fold. A database whose `corpus_fts` declares
+  another tokenizer is left alone.
+- **How.** The candidates are rows that match the user's own query and every filter and hold the words in `name`. Those
+  with exactly that name are scored with the **user's** query, sorted by that score and then the entry key, and placed
+  before the ordinary list, which keeps its order. This happens before the list is cut to `limit`, and in `hybrid`
+  outside both lanes' own cuts, so a row far down the list is still found.
+- **What is shown.** Each such row carries `Exact name match`. In `hybrid` it shows its lexical `score`, not an `rrf` score:
+  it may never have been in the fused list. Rows with that name that didn't fit are counted in a closing line, per layer
+  in a chain. When no row has exactly that name, the output is byte-identical to what it was before the rule.
+
+It reads the existing tables, so no rebuild is needed. `Python/test_exact_names.py` runs the last server without the rule
+beside the current one; `Python/mutate_exact_names.py` breaks each part of the rule and checks that a test fails.
+
 ### Query syntax (FTS5)
 
 | Form                       | Effect                                                                |

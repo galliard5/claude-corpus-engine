@@ -27,7 +27,8 @@ Command line arguments:
 #   only through the contained open), and the resolution header on both post-resolution refusals.
 # changed 2026-11-15: six mutants for audit batch 4 (C2): the word fallback for a vector query on a layer with no
 #   vector table: off, unguarded, applied to hybrid, unquoted, keeping one-letter words, and repeating words.
-# changed 2026-12-28: the look-ahead mutant follows the call it breaks (exact names first added an argument).
+# changed 2026-12-28: exact names first: the look-ahead mutant follows the call it breaks, and the one for the guard names
+#   the chain's own line, since the name comparison installs a guard too.
 """
 
 import io
@@ -188,8 +189,8 @@ MUTANTS = [
     ("identity: grouped by the raw section", "rc",
      "        units.setdefault(unit_identity(d.target_layer, d.target_key, d.target_section), []).append(d)",
      "        units.setdefault(d.target_section, []).append(d)"),
-    ("search: the guard not installed", "srv", "            conn.set_progress_handler(guard, _PROGRESS_STEPS)",
-     "            pass"),
+    ("search: the guard not installed", "srv", "            conn.set_progress_handler(guard, _PROGRESS_STEPS)\n        declarations = []",
+     "            pass\n        declarations = []"),
     ("search: a timeout reported as broken tables", "srv",
      "        # that the deadline aborts is a timeout, never a \"broken\" database.\n        if guard.fired:",
      "        # that the deadline aborts is a timeout, never a \"broken\" database.\n        if False:"),
@@ -198,7 +199,7 @@ MUTANTS = [
      "            if True:\n                declarations +="),
     ("search: no per-layer vector fallback", "srv",
      '            if lane_mode != "fts" and not _has_vector_table(conn):', "            " + OFF),
-    ("search: no look-ahead for 'more matched'", "srv", "*lane_filters, per_layer + 1, exact_names)[0]", "*lane_filters, per_layer, exact_names)[0]"),
+    ("search: no look-ahead for 'more matched'", "srv", "*lane_filters, per_layer + 1, exact_names, guard)[0]", "*lane_filters, per_layer, exact_names, guard)[0]"),
     ("search: refinement A not refused", "srv",
      '        if slots is None:\n            return "\\n".join([f"No results were returned',
      '        if False:\n            return "\\n".join([f"No results were returned'),

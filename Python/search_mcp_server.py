@@ -400,76 +400,108 @@ def _query_words(query: str) -> str:
 # nothing about any system's content. System_Documentation/Search_Server.md § Exact names first.
 # ---------------------------------------------------------------------------
 
-# The tokenizer corpus_fts is built with (build_indexes.py). Names are compared by its splitting, without the stemming.
-_NAME_TOKENIZER = "porter unicode61"
+# The declaration build_indexes.py gives corpus_fts. The rule stays off for any other, because it relies on two things in
+# it: the tokenizer, whose splitting _name_words reproduces without the stemming, and `name` being the second column,
+# whose word count is then the second number in corpus_fts_docsize.sz (FTS5 keeps one per column; an UNINDEXED one is 0).
+_FTS_DECLARATION = ("CREATE VIRTUAL TABLE corpus_fts USING fts5( path UNINDEXED, name, keywords, description, category, "
+                    "content, entry_key UNINDEXED, tokenize = 'porter unicode61' )")
+# A longer query is not a name. It also keeps every word of the query far below the 32,768 bytes SQLite cuts a token at.
+_MAX_NAME_CHARS = 1000
+_NAME_BATCH = 500               # names handed to the tokenizer at once, with a deadline check between batches
 _QUOTED_RE = re.compile(r'"((?:[^"]|"")+)"')
 _BAREWORDS_RE = re.compile(r"[0-9A-Za-z_\x80-\U0010ffff]+(?:[ \t\r\n]+[0-9A-Za-z_\x80-\U0010ffff]+)*")
 
 
 def _whole_name(query: str) -> str | None:
     """The name a query consists of, when the whole query is one complete quoted phrase (whose inside is plain text, a
-    doubled quote being a quote mark) or plain words with no FTS5 operator; otherwise None. Judged on the user's text."""
+    doubled quote being a quote mark) or plain words with no FTS5 operator; otherwise None. Judged on the user's text,
+    and by FTS5's own word boundaries: only the four ASCII spaces separate words there, so U+00A0 does not."""
     q = (query or "").strip()
     m = _QUOTED_RE.fullmatch(q)
     if m:
-        return m[1].replace('""', '"')
-    if _BAREWORDS_RE.fullmatch(q) and not {"AND", "OR", "NOT", "NEAR"} & set(q.split()):
-        return q
-    return None
+        name = m[1].replace('""', '"')
+    elif _BAREWORDS_RE.fullmatch(q) and not {"AND", "OR", "NOT", "NEAR"} & set(re.split(r"[ \t\r\n]+", q)):
+        name = q
+    else:
+        return None
+    return name if len(name) <= _MAX_NAME_CHARS else None
 
 
-def _index_splits_names_as_known(conn) -> bool:
-    """True if corpus_fts declares the tokenizer _name_words reproduces; the rule stays off for any other."""
+def _index_is_as_declared(conn) -> bool:
+    """True if corpus_fts was created with exactly the declaration above, spacing aside."""
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='corpus_fts'").fetchone()
-    m = re.search(r"""tokenize\s*=\s*(['"])(.*?)\1""", row["sql"] if row else "")
-    return bool(m) and " ".join(m[2].split()) == _NAME_TOKENIZER
+    return bool(row) and " ".join(row["sql"].split()) == _FTS_DECLARATION
 
 
-def _name_words(texts: list) -> list:
+def _check_deadline(guard) -> None:
+    """Abort as SQLite does when the search's one deadline has passed. For work done outside a SQLite statement."""
+    if guard is not None and guard():
+        raise sqlite3.OperationalError("interrupted")
+
+
+def _word_count_bytes(n: int) -> bytes:
+    """n (below 16,384) as FTS5 writes a word count in corpus_fts_docsize: SQLite's variable-length integer."""
+    return bytes([n]) if n < 128 else bytes([0x80 | n >> 7, n & 0x7F])
+
+
+def _name_words(texts: list, guard=None) -> list:
     """Each text's words as the index's tokenizer splits them, without its stemming step: SQLite's own unicode61, at the
     defaults corpus_fts uses, so case and accents are ignored exactly as the index ignores them and nothing else is."""
     conn = sqlite3.connect(":memory:")
     try:
+        if guard is not None:
+            conn.set_progress_handler(guard, _PROGRESS_STEPS)
         conn.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize = 'unicode61')")
         conn.execute("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance')")
-        conn.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", enumerate(texts))
-        out = [[] for _ in texts]
-        for doc, term in conn.execute("SELECT doc, term FROM v ORDER BY doc, offset"):
-            out[doc].append(term)
-        return [tuple(w) for w in out]
+        out = []
+        for start in range(0, len(texts), _NAME_BATCH):
+            batch = texts[start:start + _NAME_BATCH]
+            _check_deadline(guard)
+            conn.execute("DELETE FROM t")
+            conn.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", enumerate(batch))
+            words = [[] for _ in batch]
+            for doc, term in conn.execute("SELECT doc, term FROM v ORDER BY doc, offset"):
+                words[doc].append(term)
+            out += [tuple(w) for w in words]
+        return out
     finally:
         conn.close()
 
 
-def _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params) -> list:
-    """Every row that matches the user's query, passes every filter and has exactly the name the query consists of, by
-    its full score for the USER'S query, then entry key; [] when the query is not a name or no row has it. No limit:
-    the caller cuts, so a row far down the ordinary list is still found."""
+def _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit, guard=None) -> tuple:
+    """(the first `limit` rows, how many there are) of the rows that match the user's query, pass every filter and have
+    exactly the name the query consists of, by their full score for the USER'S query, then entry key; ([], 0) when the
+    query is not a name or no row has it. Every such row is considered, however far down the ordinary list it is.
+    `guard` is the search's own deadline: a common word can bring thousands of names to compare."""
     name = _whole_name(query)
-    if name is None or not _index_splits_names_as_known(conn):
-        return []
-    want = _name_words([name])[0]
+    if name is None or not _index_is_as_declared(conn):
+        return [], 0
+    want = _name_words([name], guard)[0]
     if not want:
-        return []
-    # A phrase search of the name column only proposes candidates (it stems, and matches inside longer names).
+        return [], 0
+    # The phrase and the stored word count leave the rows whose whole name has the query's words up to stemming, without
+    # reading any other name. Those names are compared unstemmed, each distinct one once.
     where = "".join(f"\n  AND {f}" for f in subquery_filters)
-    candidates = conn.execute(
-        f"SELECT f.rowid AS rowid, f.name AS name FROM corpus_fts f WHERE corpus_fts MATCH ?{where}",
-        [f'{match_expr} AND name : "{" ".join(want)}"'] + subquery_params).fetchall()
-    ids = [c["rowid"] for c, words in zip(candidates, _name_words([c["name"] for c in candidates])) if words == want]
-    if not ids:
-        return []
+    size = _word_count_bytes(len(want))
+    close: dict = {}
+    for row in conn.execute(
+            f"SELECT f.rowid AS rowid, f.name AS name FROM corpus_fts f WHERE corpus_fts MATCH ?\n"
+            f"  AND (SELECT substr(d.sz, 2, ?) FROM corpus_fts_docsize d WHERE d.id = f.rowid) = ?{where}",
+            [f'{match_expr} AND name : "{" ".join(want)}"', len(size), size] + subquery_params):
+        close.setdefault(row["name"], []).append(row["rowid"])
+    names = list(close)
+    ids = [i for nm, words in zip(names, _name_words(names, guard)) if words == want for i in close[nm]] if names else []
     rows = _fts_lane(conn, match_expr, subquery_filters + ["+f.rowid IN (SELECT value FROM json_each(?))"],
-                     subquery_params + [json.dumps(ids)], len(ids))
-    rows.sort(key=lambda r: (r["rank"], r["entry_key"]))
-    return rows
+                     subquery_params + [json.dumps(ids)], limit, ties=", f.entry_key") if ids else []
+    _check_deadline(guard)
+    return rows, len(ids)
 
 
-def _exact_names_first(exact, scored, limit) -> list:
+def _exact_names_first(exact, total, scored, limit) -> list:
     """The exact-name rows, then `scored` in its own order without them, cut to limit. An exact row keeps its lexical
     score and says so: in hybrid it may never have been in the fused list, so it has no fused score to show."""
     ids = {r["rowid"] for r in exact}
-    first = [({**r, "exact_names": len(exact), "score_label": "score"}, abs(r["rank"])) for r in exact]
+    first = [({**r, "exact_names": total, "score_label": "score"}, abs(r["rank"])) for r in exact]
     return (first + [(r, s) for r, s in scored if r["rowid"] not in ids])[:limit]
 
 
@@ -736,9 +768,9 @@ _DISPLAY_COLS = """
 """
 
 
-def _fts_lane(conn, match_expr, subquery_filters, subquery_params, limit):
+def _fts_lane(conn, match_expr, subquery_filters, subquery_params, limit, ties=""):
     """Lexical BM25 lane. Returns ordered list of row dicts with a `preview`
-    (highlighted snippet) and `rank` (bm25; more negative = better)."""
+    (highlighted snippet) and `rank` (bm25; more negative = better). `ties` adds a second sort key."""
     where_clause = "WHERE corpus_fts MATCH ?"
     if subquery_filters:
         where_clause += "\n  AND " + "\n  AND ".join(subquery_filters)
@@ -750,7 +782,7 @@ def _fts_lane(conn, match_expr, subquery_filters, subquery_params, limit):
         FROM corpus_fts f
         LEFT JOIN corpus_meta m ON f.entry_key = m.entry_key
         {where_clause}
-        ORDER BY rank
+        ORDER BY rank{ties}
         LIMIT ?
         """,
         [match_expr] + subquery_params + [limit],
@@ -1137,7 +1169,7 @@ def search_corpus(
             needs_vectors = False
 
         scored, score_label = _run_lanes(conn, mode, query, match_expr, subquery_filters, subquery_params,
-                                         vec_filters, vec_params, limit, exact_names)
+                                         vec_filters, vec_params, limit, exact_names, guard)
 
         # Must happen before the connection closes; only touches displayed rows.
         manifests = (
@@ -1230,10 +1262,11 @@ def _filter_suffixes(category_filter, type_filter, missing_filter, reps) -> list
 
 
 def _run_lanes(conn, mode, query, match_expr, subquery_filters, subquery_params, vec_filters, vec_params,
-               limit, exact_names=False) -> tuple:
+               limit, exact_names=False, guard=None) -> tuple:
     """(scored rows, score label) from ONE open database, in its own ranking. A chain search calls this once per
     layer and never compares the scores it returns across layers. exact_names (off unless the caller says so: the
-    corpus shares this function) puts rows named exactly what the query says first; a vector lane ignores it."""
+    corpus shares this function) puts rows named exactly what the query says first, within the search's own deadline,
+    `guard`; a vector lane ignores it."""
     if mode == "fts":
         scored = [
             (r, abs(r["rank"]))
@@ -1269,9 +1302,9 @@ def _run_lanes(conn, mode, query, match_expr, subquery_filters, subquery_params,
         score_label = "rrf"
 
     if exact_names and mode != "vector":
-        exact = _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params)
+        exact, total = _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit, guard)
         if exact:
-            scored = _exact_names_first(exact, scored, limit)
+            scored = _exact_names_first(exact, total, scored, limit)
     return scored, score_label
 
 
@@ -1400,7 +1433,7 @@ def _chain_search(query, limit, per_layer, mode, category_filter, type_filter, m
                         continue
                     lane_filters = _filters(words, category_filter, type_filter, missing_filter, reps)
                     lane_notes[l.module] = "no vector table - fts on any of the query's words"
-            results[l.module] = _run_lanes(conn, lane_mode, query, *lane_filters, per_layer + 1, exact_names)[0]
+            results[l.module] = _run_lanes(conn, lane_mode, query, *lane_filters, per_layer + 1, exact_names, guard)[0]
         counts = [min(len(results[l.module]), per_layer) for l in order]
         slots, need = rules_chain.allocate(counts, limit, per_layer)
         given = dict(zip([l.module for l in order], slots or counts))

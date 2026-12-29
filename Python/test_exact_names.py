@@ -26,6 +26,8 @@ Command line arguments:
     --no-pause   Skip end-of-run pause
 
 # changed 2026-12-28: created with the exact-name rule.
+# changed 2026-12-28: Codex's review of the first version: TestEdges (full score, many near misses, long names, U+00A0,
+#   folding, the stored word count) and TestDeadline; an index declared any other way is left alone.
 """
 
 import argparse
@@ -134,6 +136,16 @@ class NameFixture(ChainFixture):
                                "include = *.jsonl\n")
         with mock.patch.object(bi.embedding, "embed_documents", side_effect=lambda ts: [vec(t) for t in ts]):
             self.names = bi.build_and_publish(self.root, self.index, d / "index.cfg", build_vectors=self.VECTORS)
+
+    def module(self, mid, records):
+        """Build and publish one more module holding `records`, in this order."""
+        d = self.root / "Game_Systems" / mid.capitalize()
+        write(d / f"{mid}.md", manifest(mid, resolution="defined"))
+        write(d / "data" / "things.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
+        write(d / "index.cfg", f"[system]\nmodule = {mid}\n\n[representation dataset]\npath = data\nauthority = "
+                               f"derived\ninclude = *.jsonl\n")
+        bi.build_and_publish(self.root, self.index, d / "index.cfg", build_vectors=False)
+        return mid
 
     def run_on(self, server, query, **kw):
         with mock.patch.object(server, "_CORPUS_ROOT", self.root), \
@@ -266,6 +278,182 @@ class TestTheRule(NameFixture):
                     self.assertEqual(marked, keys)
 
 
+class TestEdges(NameFixture):
+    def marked(self, out):
+        return [b[0].split("/", 1)[1] for b in self.blocks(out) if MARK in b[3]]
+
+    def test_order_uses_the_full_score_not_the_printed_one(self):
+        """A word in most rows scores almost nothing, so both rows print 0.00; the better one must still lead."""
+        m = self.module("round", [rec("a", "Copper", FILL), rec("z", "Copper", "")]
+                        + [rec(f"n{i}", f"Copper {i}", "Copper.") for i in range(40)])
+        out = self.new("copper", system=m, limit=5)
+        self.assertEqual([b[2] for b in self.blocks(out)][:2], ["0.00", "0.00"])
+        self.assertEqual(self.marked(out), ["z", "a"])
+
+    def test_the_only_exact_name_may_come_after_any_number_of_near_misses(self):
+        near = [rec(f"n{i:04}", f"Copper gear {i}", "") for i in range(1200)]
+        for where in (0, 55, 1200):
+            m = self.module(f"late{where}", near[:where] + [rec("whole", "Copper", FILL)] + near[where:])
+            with self.subTest(where=where):
+                out = self.new("copper", system=m, limit=3)
+                self.assertEqual(self.marked(out), ["whole"])
+                self.assertNotIn("with exactly this name", out)
+
+    def test_many_different_names_that_only_stem_alike(self):
+        m = self.module("stems", [rec(f"n{i:03}", "Coppers" + "!" * i) for i in range(srv._NAME_BATCH + 60)]
+                        + [rec("whole", "Copper", FILL)])
+        self.assertEqual(self.marked(self.new("copper", system=m, limit=3)), ["whole"])
+
+    def test_long_names_and_the_longest_supported_query(self):
+        word, long, over = "a" * 81, "b" * srv._MAX_NAME_CHARS, "c" * (srv._MAX_NAME_CHARS + 1)
+        m = self.module("long", [rec("w", word), rec("l", long), rec("o", over), rec("n", word + " more"),
+                                 rec("p", "Copper" + "!" * 5000)])
+        self.assertEqual(self.marked(self.new(word, system=m)), ["w"])
+        self.assertEqual(self.marked(self.new(long, system=m)), ["l"])
+        self.assertEqual(self.new(over, system=m), self.old(over, system=m))          # too long to be called a name
+        self.assertEqual(self.marked(self.new("copper", system=m)), ["p"])            # the row's length doesn't matter
+
+    def test_a_space_that_is_not_an_operator_boundary(self):
+        """U+00A0 is a word character to FTS5's query parser, so OR between two of them is no operator."""
+        nb = "\u00a0"
+        m = self.module("nbsp", [rec("whole", f"Amber{nb}OR{nb}Star", FILL), rec("plain", "Amber OR Star", FILL),
+                                 rec("more", "Big Amber OR Star", "Amber or star."), rec("amber", "Amber"), rec("star", "Star")])
+        self.assertEqual(sorted(self.marked(self.new(f"Amber{nb}OR{nb}Star", system=m))), ["plain", "whole"])
+        self.assertEqual(sorted(self.marked(self.new(f'"Amber{nb}OR{nb}Star"', system=m))), ["plain", "whole"])
+        self.assertEqual(self.new("Amber OR Star", system=m), self.old("Amber OR Star", system=m))
+
+    def test_letters_are_folded_exactly_as_the_index_folds_them(self):
+        names = ["\u1e09", "c", "\u00e7", "\u03c3\u03bf\u03c6\u03c2", "\u03a3\u039f\u03a6\u03a3", "\u03c3\u03bf\u03c6\u03c3", "\u0130x", "ix",
+                 "\u0131x", "\u212a9", "k9", "stra\u00dfe", "strasse", "\u017fun", "sun", "\u00d8re", "ore", "m\u00b2", "m2"]
+        m = self.module("fold", [rec(f"r{i:02}", n, FILL) for i, n in enumerate(names)])
+        ref = vocab_words(names)                                  # SQLite's own answer, asked for by this file
+        for i, n in enumerate(names):
+            with self.subTest(name=n):
+                self.assertEqual(sorted(self.marked(self.new(f'"{n}"', system=m, limit=50))),
+                                 [f"r{j:02}" for j, w in enumerate(ref) if w == ref[i]])
+
+    def test_the_stored_word_count_is_the_names_word_count(self):
+        """The rule skips a row by the count FTS5 stores for it, so that count must be the tokenizer's, for every row."""
+        names = [r["name"] for r in THINGS] + ["w " * n for n in (1, 2, 126, 127, 128, 129, 300, 499)] + ["e\u0301 \u1e09 \u00b2 !"]
+        self.module("sizes", [rec(f"r{i:03}", n or "x", FILL) for i, n in enumerate(names)])
+        got = self.gen_rows("sizes", "SELECT f.name, substr(d.sz, 2, 2) FROM corpus_fts f JOIN corpus_fts_docsize d ON "
+                                     "d.id = f.rowid ORDER BY f.rowid")
+        self.assertEqual(len(got), len(names))
+        for (name, stored), words in zip(got, vocab_words([n for n, _ in got])):
+            want = srv._word_count_bytes(len(words))
+            self.assertEqual(stored[:len(want)], want, name[:40])
+
+    def test_names_of_many_words(self):
+        m = self.module("many", [rec(f"r{n}", " ".join(["w"] * n)) for n in (1, 2, 127, 128, 129, 300, 499)])
+        for n in (1, 2, 127, 128, 129, 300, 499):
+            self.assertEqual(self.marked(self.new('"' + " ".join(["w"] * n) + '"', system=m, limit=3)), [f"r{n}"])
+
+    def test_only_rows_the_filters_leave_are_compared(self):
+        with mock.patch.object(srv, "_name_words", side_effect=srv._name_words) as words:
+            self.new('"signal fire"')
+            self.assertEqual([len(c.args[0]) for c in words.call_args_list], [1, 1])      # the query, one distinct name
+            words.reset_mock()
+            self.new('"signal fire"', type_filter="nothing")
+            self.assertEqual([len(c.args[0]) for c in words.call_args_list], [1])         # the query only
+
+
+def vocab_words(texts):
+    """unicode61's split of each text, read back through an fts5vocab table of this file's own."""
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE VIRTUAL TABLE a USING fts5(b, tokenize = \"unicode61\")")
+    conn.executemany("INSERT INTO a(rowid, b) VALUES (?, ?)", ((i + 1, t) for i, t in enumerate(texts)))
+    conn.execute("CREATE VIRTUAL TABLE i USING fts5vocab(a, instance)")
+    out = {}
+    for doc, off, term in conn.execute("SELECT doc, offset, term FROM i"):
+        out.setdefault(doc, []).append((off, term))
+    conn.close()
+    return [tuple(t for _o, t in sorted(out.get(i + 1, []))) for i in range(len(texts))]
+
+
+TIMED_OUT = "[!] Search aborted: query exceeded the "
+
+
+class TestDeadline(NameFixture):
+    """The name comparison runs outside SQLite's own progress checks, so it must ask the search's one deadline itself."""
+
+    def expire_after(self, attr, calls):
+        """Patch srv.<attr> so that the current search's deadline passes once it has been called `calls` times."""
+        guards, seen, real, guard_class = [], [0], getattr(srv, attr), srv._QueryGuard
+
+        def make(seconds):
+            guards.append(guard_class(seconds))
+            return guards[-1]
+
+        def wrapped(*a, **kw):
+            seen[0] += 1
+            if seen[0] == calls:
+                guards[-1]._deadline = 0
+            return real(*a, **kw)
+        return mock.patch.multiple(srv, **{attr: wrapped, "_QueryGuard": make})
+
+    def test_no_exact_name_after_the_deadline(self):
+        m = self.module("near", [rec(f"n{i:04}", f"Copper gear {i}") for i in range(300)] + [rec("many", "Coppers")])
+        for calls in (1, 2):                                       # the query's own words; the near misses' words
+            with self.subTest(calls=calls), self.expire_after("_name_words", calls):
+                self.assertTrue(self.new("copper", system=m).startswith(TIMED_OUT))
+        m = self.module("none", [rec(f"n{i:04}", f"Copper gear {i}") for i in range(300)])
+        with self.expire_after("_name_words", 1):                   # and with nothing left to compare
+            self.assertTrue(self.new("copper", system=m).startswith(TIMED_OUT))
+
+    def test_an_exact_name_found_after_the_deadline(self):
+        m = self.module("near", [rec(f"n{i:04}", f"Copper gear {i}") for i in range(300)] + [rec("whole", "Copper")])
+        for attr, calls in (("_name_words", 1), ("_name_words", 2), ("_fts_lane", 2)):
+            with self.subTest(attr=attr, calls=calls), self.expire_after(attr, calls):
+                self.assertTrue(self.new("copper", system=m).startswith(TIMED_OUT))
+
+    def test_a_later_chain_layer(self):
+        cfg = make_layer(self.root, module="house", dirname="House", kind="homebrew", extends="names")
+        bi.build_and_publish(self.root, self.index, cfg, build_vectors=False)
+        with mock.patch.object(srv, "_name_words", side_effect=srv._name_words) as words:
+            self.run_on(srv, "brass lantern", chain="names,house")
+            total = words.call_count
+        self.assertGreaterEqual(total, 3)
+        with self.expire_after("_name_words", total):               # in the last layer searched
+            self.assertTrue(self.run_on(srv, "brass lantern", chain="names,house").startswith(TIMED_OUT))
+
+    def test_inside_one_batch(self):
+        """One batch, so the only check after the first can come from SQLite working on the second connection."""
+        import sqlite3
+        calls = []
+
+        def guard():
+            calls.append(1)
+            return len(calls) > 1
+        with self.assertRaises(sqlite3.OperationalError):
+            srv._name_words([" ".join(f"w{i}x{j}" for j in range(40)) for i in range(srv._NAME_BATCH)], guard)
+        self.assertEqual(len(calls), 2)
+
+    def test_between_batches(self):
+        import sqlite3
+        guard = srv._QueryGuard(3600)
+        calls = []
+
+        def deadline(g):
+            calls.append(g)
+            if len(calls) == 3:
+                raise sqlite3.OperationalError("interrupted")
+        with mock.patch.object(srv, "_check_deadline", deadline), self.assertRaises(sqlite3.OperationalError):
+            srv._name_words(["a"] * (srv._NAME_BATCH * 5), guard)
+        self.assertEqual(srv._name_words(["a b"] * 1201, guard), [("a", "b")] * 1201)
+
+    def test_the_second_connection_stops_too(self):
+        import sqlite3
+        guard = srv._QueryGuard(0)
+        with self.assertRaises(sqlite3.OperationalError):
+            srv._name_words([f"a b c d {i}" for i in range(5000)], guard)
+        self.assertTrue(guard.fired)
+
+    def test_a_search_in_time_is_unaffected(self):
+        with self.expire_after("_name_words", 10 ** 9):
+            self.assertIn(MARK, self.new("brass lantern"))
+
+
 LEFT_ALONE = ["brass OR lantern", "brass AND lantern", "brass NOT cursed", "brass lantern*", '"brass lantern" *',
               '"brass" "lantern"', '"brass" lantern', '"brass" + "lantern"', "(brass lantern)", '("brass lantern")',
               'name:"brass lantern"', "name:lantern", '^"brass lantern"', 'NEAR("brass lantern" "x")', "NOT", "AND",
@@ -315,17 +503,26 @@ class TestLeftAlone(NameFixture):
         conn.commit()
         conn.close()
 
-    def test_a_database_with_another_tokenizer_is_left_alone(self):
-        real = srv._index_splits_names_as_known
-        with mock.patch.object(srv, "_index_splits_names_as_known", return_value=False):
-            self.assertEqual(self.new('"brass lantern"'), self.old('"brass lantern"'))
+    def test_an_index_declared_any_other_way_is_left_alone(self):
         import sqlite3
-        for tok, want in (("porter unicode61", True), ("unicode61", False), ("porter ascii", False),
-                          ("porter unicode61 remove_diacritics 0", False), ("trigram", False)):
+        real = srv._index_is_as_declared
+        with mock.patch.object(srv, "_index_is_as_declared", return_value=False):
+            self.assertEqual(self.new('"brass lantern"'), self.old('"brass lantern"'))
+        ours = self.gen_rows("names", "SELECT sql FROM sqlite_master WHERE name = 'corpus_fts'")[0][0]
+        cases = [(ours, True), (ours.replace("'porter unicode61'", "'unicode61'"), False),
+                 (ours.replace("'porter unicode61'", "'porter ascii'"), False),
+                 (ours.replace("porter unicode61", "porter unicode61 remove_diacritics 0"), False),
+                 (ours.replace("tokenize = 'porter unicode61'", "/* tokenize = 'porter unicode61' */ tokenize = 'ascii'"), False),
+                 (ours.replace("tokenize = 'porter unicode61'", "-- tokenize = 'porter unicode61'\n tokenize = 'ascii'"), False),
+                 (re.sub(r"path\s+UNINDEXED", "path", ours), False),
+                 (re.sub(r"name,\s+keywords", "keywords, name", ours), False),
+                 (ours.replace("tokenize", "columnsize = 0, tokenize"), False)]
+        self.assertEqual(len({c[0] for c in cases}), len(cases))   # every variant really is one
+        for sql, want in cases:
             conn = sqlite3.connect(":memory:")
             conn.row_factory = sqlite3.Row
-            conn.execute(f'CREATE VIRTUAL TABLE corpus_fts USING fts5(name, tokenize = "{tok}")')
-            with self.subTest(tok=tok):
+            conn.execute(sql)
+            with self.subTest(sql=sql):
                 self.assertIs(real(conn), want)
             conn.close()
 
@@ -447,7 +644,7 @@ class TestChains(NameFixture):
 
 class TestParts(unittest.TestCase):
     def test_which_queries_are_names(self):
-        for q in ('"a b"', "a b", '"a ""b"" c"', '"AND"', "and or not near", "é ü", "a_b 2"):
+        for q in ('"a b"', "a b", '"a ""b"" c"', '"AND"', "and or not near", "é ü", "a_b 2", "a\u00a0OR\u00a0b"):
             with self.subTest(q=q):
                 self.assertIsNotNone(srv._whole_name(q))
         for q in LEFT_ALONE:

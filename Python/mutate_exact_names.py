@@ -14,6 +14,7 @@ Command line arguments:
     --no-pause   Skip end-of-run pause
 
 # changed 2026-12-28: created with the exact-name rule.
+# changed 2026-12-28: Codex's review of the first version: its three escaped faults, the deadline, the word count.
 """
 
 import argparse
@@ -36,29 +37,36 @@ MUTANTS = [
     ("on for a vector request that falls back (chain)", 'exact_names = mode != "vector"                  #',
      "exact_names = True  #"),
     ("off for hybrid", '    if exact_names and mode != "vector":', '    if exact_names and mode == "fts":'),
-    ("off in chains", "per_layer + 1, exact_names)[0]", "per_layer + 1, False)[0]"),
-    ("operators count as plain words", 'and not {"AND", "OR", "NOT", "NEAR"} & set(q.split())', ""),
+    ("off in chains", "per_layer + 1, exact_names, guard)[0]", "per_layer + 1, False, guard)[0]"),
+    ("operators count as plain words", 'and not {"AND", "OR", "NOT", "NEAR"} & set(re.split(r"[ \\t\\r\\n]+", q))', ""),
+    ("U+00A0 taken for an operator boundary", 'set(re.split(r"[ \\t\\r\\n]+", q))', "set(q.split())"),
+    ("no longest name", "return name if len(name) <= _MAX_NAME_CHARS else None", "return name"),
+    ("long names refused", "return name if len(name) <= _MAX_NAME_CHARS else None", "return name if len(name) < 80 else None"),
     ("part of a query is enough", "    m = _QUOTED_RE.fullmatch(q)", "    m = _QUOTED_RE.match(q)"),
-    ("a doubled quote is not decoded", """return m[1].replace('""', '"')""", "return m[1]"),
-    ("any tokenizer will do", 'return bool(m) and " ".join(m[2].split()) == _NAME_TOKENIZER', "return True"),
+    ("a doubled quote is not decoded", """name = m[1].replace('""', '"')""", "name = m[1]"),
+    ("any index will do", 'return bool(row) and " ".join(row["sql"].split()) == _FTS_DECLARATION', "return True"),
+    ("the declared tokenizer read past a comment", 'return bool(row) and " ".join(row["sql"].split()) == _FTS_DECLARATION',
+     "return \"tokenize = 'porter unicode61'\" in row['sql']"),
     # ---- what counts as the same name
     ("stemming let in", "tokenize = 'unicode61')", "tokenize = 'porter unicode61')"),
     ("accents kept apart", "tokenize = 'unicode61')", "tokenize = 'unicode61 remove_diacritics 0')"),
-    ("a longer name counts", "if words == want]", "if set(want) <= set(words)]"),
-    ("repeated words ignored", "if words == want]", "if set(words) == set(want)]"),
+    ("word counts never compared, any longer name counts", "if words == want for i", "if True for i"),
+    ("the stored count read from the wrong column", "substr(d.sz, 2, ?)", "substr(d.sz, 1, ?)"),
+    ("long names' counts read as one byte", "return bytes([n]) if n < 128 else bytes([0x80 | n >> 7, n & 0x7F])",
+     "return bytes([n & 0x7F])"),
+    ("only the first 49 names compared", "    names = list(close)\n", "    names = list(close)[:49]\n"),
     # ---- order, filters and scores
-    ("a filter dropped when finding", """        [f'{match_expr} AND name : "{" ".join(want)}"'] + subquery_params).fetchall()""",
-     """        [f'{match_expr} AND name : "{" ".join(want)}"'] + subquery_params).fetchall() if False else conn.execute(
-        "SELECT rowid, name FROM corpus_fts WHERE corpus_fts MATCH ?", [f'name : "{" ".join(want)}"']).fetchall()"""),
-    ("filters dropped altogether", "        exact = _exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params)",
-     "        exact = _exact_name_rows(conn, query, _wrap_query(query), [], [])"),
+    ("a filter dropped when finding", "WHERE d.id = f.rowid) = ?{where}\",", "WHERE d.id = f.rowid) = ?{where}\"[:-len(where) or None],"),
+    ("filters dropped altogether", "_exact_name_rows(conn, query, match_expr, subquery_filters, subquery_params, limit, guard)\n",
+     "_exact_name_rows(conn, query, _wrap_query(query), [], [], limit, guard)\n"),
     ("scored by the narrower query", "    rows = _fts_lane(conn, match_expr, subquery_filters + [",
      """    rows = _fts_lane(conn, f'{match_expr} AND name : "{" ".join(want)}"', subquery_filters + ["""),
-    ("ties reversed", '    rows.sort(key=lambda r: (r["rank"], r["entry_key"]))',
-     '    rows.sort(key=lambda r: r["entry_key"], reverse=True)\n    rows.sort(key=lambda r: r["rank"])'),
-    ("applied after the cut", "            scored = _exact_names_first(exact, scored, limit)",
+    ("ties reversed", 'ties=", f.entry_key")', 'ties=", f.entry_key DESC")'),
+    ("ties left to chance", 'ties=", f.entry_key")', 'ties=", -f.rowid")'),
+    ("ordered by the printed score", "ORDER BY rank{ties}", "ORDER BY round(rank, 2){ties}"),
+    ("applied after the cut", "            scored = _exact_names_first(exact, total, scored, limit)",
      "            have = {r['rowid'] for r, _ in scored}\n"
-     "            scored = _exact_names_first([r for r in exact if r['rowid'] in have], scored, limit)"),
+     "            scored = _exact_names_first([r for r in exact if r['rowid'] in have], total, scored, limit)"),
     ("a row shown twice", ' for r, s in scored if r["rowid"] not in ids])[:limit]', " for r, s in scored])[:limit]"),
     ("the limit exceeded", ' for r, s in scored if r["rowid"] not in ids])[:limit]', ' for r, s in scored if r["rowid"] not in ids])'),
     ("the rest dropped", "    return (first + [(r, s) for r, s in scored if r[\"rowid\"] not in ids])[:limit]",
@@ -69,13 +77,19 @@ MUTANTS = [
     ("a lexical score called rrf", ', "score_label": "score"}', "}"),
     ("hidden rows not counted (single)", "    if hidden:\n        lines.append(f\"(+", "    if False:\n        lines.append(f\"(+"),
     ("hidden rows not counted (chain)", "            if hidden:", "            if False:"),
+    ("only the shown rows counted", '"exact_names": total,', '"exact_names": len(exact),'),
+    # ---- the search's one deadline
+    ("no check before an answer goes back", "    _check_deadline(guard)\n    return rows, len(ids)", "    return rows, len(ids)"),
+    ("the second connection has no deadline", "        if guard is not None:\n            conn.set_progress_handler",
+     "        if False:\n            conn.set_progress_handler"),
+    ("no check between batches", "            _check_deadline(guard)\n            conn.execute(\"DELETE", "            conn.execute(\"DELETE"),
+    ("the deadline not handed over (single)", "limit, exact_names, guard)\n", "limit, exact_names)\n"),
+    ("the deadline not handed over (chain)", "per_layer + 1, exact_names, guard)[0]", "per_layer + 1, exact_names)[0]"),
+    ("an abort that isn't recorded as a timeout", "if guard is not None and guard():", "if guard is not None and time.monotonic() > guard._deadline:"),
     ("the hidden count forgets what is shown", "return shown[0] - len(shown) if shown else 0", "return shown[0] if shown else 0"),
 ]
 
-EQUIVALENT = {
-    # _fts_lane applies every filter again when it scores the rows found, so a row a filter excludes is dropped there.
-    "a filter dropped when finding",
-}
+EQUIVALENT: set = set()
 
 
 def run(job) -> tuple:
